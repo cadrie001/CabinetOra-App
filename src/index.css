@@ -1,0 +1,89 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-display: "Outfit", system-ui, sans-serif;
+    --font-sans: "Plus Jakarta Sans", system-ui, sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+    /* CABINETORA Global Brand Design Tokens */
+    --brand-navy: #082D5B;
+    --brand-navy-hover: #062348;
+    --brand-blue: #0756A5;
+    --brand-orange: #F36C0B;
+    --brand-orange-hover: #D95E08;
+    --brand-white: #FFFFFF;
+    --brand-bg: #F5F7FA;
+    --brand-surface: #FFFFFF;
+    --brand-surface-muted: #F1F5F9;
+    --brand-text: #172B45;
+    --brand-text-secondary: #64748B;
+    --brand-border: #E2E8F0;
+  }
+
+  .dark {
+    --brand-bg: #0B1320;
+    --brand-surface: #111C2E;
+    --brand-surface-muted: #16243A;
+    --brand-text: #F1F5F9;
+    --brand-text-secondary: #94A3B8;
+    --brand-border: #1E2E47;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    font-family: var(--font-sans);
+    background-color: var(--brand-bg);
+    color: var(--brand-text);
+  }
+
+  h1,
+  h2,
+  h3,
+  .font-display {
+    font-family: var(--font-display);
+  }
+
+  .font-mono,
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    outline: 2px solid var(--brand-orange);
+    outline-offset: 2px;
+  }
+}
+
+/* Custom thin scrollbars for compact mobile/desktop inspector drawers */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.35);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(7, 86, 165, 0.55);
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  body {
+    background: #ffffff !important;
+    color: #172B45 !important;
+  }
+}

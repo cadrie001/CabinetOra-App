@@ -1,0 +1,6 @@
+{
+  "name": "CABINETORA",
+  "description": "Cabinet Design & Manufacturing Software — 2D/3D cabinet design, cutting lists, material calculations, and board optimisation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
