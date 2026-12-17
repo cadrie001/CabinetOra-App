@@ -1,0 +1,245 @@
+[
+  {
+    "id": "pgb-fls-lnh",
+    "name": "Lannach",
+    "code": "PGB-LNH",
+    "finish": "Textured",
+    "hex": "#C8A97E",
+    "category": "Woodgrains",
+    "range": "Formica Lifeseal Worktops"
+  },
+  {
+    "id": "pgb-fls-tor",
+    "name": "Torra",
+    "code": "PGB-TOR",
+    "finish": "Lifeseal",
+    "hex": "#9C8068",
+    "category": "Woodgrains",
+    "range": "Formica Lifeseal Worktops"
+  },
+  {
+    "id": "pgb-fls-sax",
+    "name": "Saxon Oak",
+    "code": "PGB-SAX",
+    "finish": "Lifeseal",
+    "hex": "#B89B72",
+    "category": "Woodgrains",
+    "range": "Formica Lifeseal Worktops"
+  },
+  {
+    "id": "pgb-fls-mar",
+    "name": "Martinique",
+    "code": "PGB-MAR",
+    "finish": "Lifeseal",
+    "hex": "#7A5C45",
+    "category": "Woodgrains",
+    "range": "Formica Lifeseal Worktops"
+  },
+  {
+    "id": "pgb-fls-lnk",
+    "name": "Laniakea",
+    "code": "PGB-LNK",
+    "finish": "Lifeseal",
+    "hex": "#8E8C88",
+    "category": "Stones & Structure",
+    "range": "Formica Lifeseal Worktops"
+  },
+  {
+    "id": "pgb-fls-far",
+    "name": "Faroe",
+    "code": "PGB-FAR",
+    "finish": "Lifeseal",
+    "hex": "#E4DCCB",
+    "category": "Stones & Structure",
+    "range": "Formica Lifeseal Worktops"
+  },
+  {
+    "id": "pgb-fls-oli",
+    "name": "Oliana",
+    "code": "PGB-OLI",
+    "finish": "Lifeseal",
+    "hex": "#EDEBE6",
+    "category": "Stones & Structure",
+    "range": "Formica Lifeseal Worktops"
+  },
+  {
+    "id": "pgb-fls-ela",
+    "name": "Elara",
+    "code": "PGB-ELA",
+    "finish": "Lifeseal",
+    "hex": "#6B5242",
+    "category": "Stones & Structure",
+    "range": "Formica Lifeseal Worktops"
+  },
+  {
+    "id": "pgb-fls-mer",
+    "name": "Meribel",
+    "code": "PGB-MER",
+    "finish": "Lifeseal",
+    "hex": "#E8E6E1",
+    "category": "Stones & Structure",
+    "range": "Formica Lifeseal Worktops"
+  },
+  {
+    "id": "pgb-fls-pan",
+    "name": "Pantanal",
+    "code": "PGB-PAN",
+    "finish": "Lifeseal",
+    "hex": "#3F5A4B",
+    "category": "Stones & Structure",
+    "range": "Formica Lifeseal Worktops"
+  },
+  {
+    "id": "pgb-fls-brl",
+    "name": "Brooklyn Loft",
+    "code": "PGB-BRL",
+    "finish": "Lifeseal",
+    "hex": "#8A8985",
+    "category": "Stones & Structure",
+    "range": "Formica Lifeseal Worktops"
+  },
+  {
+    "id": "pgb-fls-mal",
+    "name": "Malbacco",
+    "code": "PGB-MAL",
+    "finish": "Lifeseal",
+    "hex": "#D8CDB8",
+    "category": "Stones & Structure",
+    "range": "Formica Lifeseal Worktops"
+  },
+  {
+    "id": "pgb-fls-kri",
+    "name": "Kristall",
+    "code": "PGB-KRI",
+    "finish": "Lifeseal",
+    "hex": "#D9D7D2",
+    "category": "Stones & Structure",
+    "range": "Formica Lifeseal Worktops"
+  },
+  {
+    "id": "pgb-fls-cat",
+    "name": "Catalan",
+    "code": "PGB-CAT",
+    "finish": "Lifeseal",
+    "hex": "#A89F94",
+    "category": "Stones & Structure",
+    "range": "Formica Lifeseal Worktops"
+  },
+  {
+    "id": "pgb-fls-ant",
+    "name": "Antares",
+    "code": "PGB-ANT",
+    "finish": "Lifeseal",
+    "hex": "#4A4A4C",
+    "category": "Stones & Structure",
+    "range": "Formica Lifeseal Worktops"
+  },
+  {
+    "id": "pgb-fls-veb",
+    "name": "Vento Blu",
+    "code": "PGB-VEB",
+    "finish": "Lifeseal",
+    "hex": "#4C6478",
+    "category": "Stones & Structure",
+    "range": "Formica Lifeseal Worktops"
+  },
+  {
+    "id": "pgb-fls-mor",
+    "name": "Moreno",
+    "code": "PGB-MOR",
+    "finish": "Lifeseal",
+    "hex": "#5A4A40",
+    "category": "Stones & Structure",
+    "range": "Formica Lifeseal Worktops"
+  },
+  {
+    "id": "pgb-fls-aka",
+    "name": "Akashi",
+    "code": "PGB-AKA",
+    "finish": "Lifeseal",
+    "hex": "#BDB8B0",
+    "category": "Stones & Structure",
+    "range": "Formica Lifeseal Worktops"
+  },
+  {
+    "id": "pgb-fls-vol",
+    "name": "Volans",
+    "code": "PGB-VOL",
+    "finish": "Lifeseal",
+    "hex": "#76736F",
+    "category": "Stones & Structure",
+    "range": "Formica Lifeseal Worktops"
+  },
+  {
+    "id": "pgb-fls-cas",
+    "name": "Cassiopeia",
+    "code": "PGB-CAS",
+    "finish": "Lifeseal",
+    "hex": "#2F2F31",
+    "category": "Stones & Structure",
+    "range": "Formica Lifeseal Worktops"
+  },
+  {
+    "id": "pgb-fls-tuc",
+    "name": "Tucana",
+    "code": "PGB-TUC",
+    "finish": "Lifeseal",
+    "hex": "#9A968F",
+    "category": "Stones & Structure",
+    "range": "Formica Lifeseal Worktops"
+  },
+  {
+    "id": "pgb-fls-com",
+    "name": "Comet Granite",
+    "code": "PGB-COM",
+    "finish": "Lifeseal",
+    "hex": "#55545A",
+    "category": "Stones & Structure",
+    "range": "Formica Lifeseal Worktops"
+  },
+  {
+    "id": "pgb-fls-bls",
+    "name": "Black Slate",
+    "code": "PGB-BLS",
+    "finish": "Lifeseal",
+    "hex": "#2B2B2D",
+    "category": "Stones & Structure",
+    "range": "Formica Lifeseal Worktops"
+  },
+  {
+    "id": "pgb-fls-aqu",
+    "name": "Aquila",
+    "code": "PGB-AQU",
+    "finish": "Lifeseal",
+    "hex": "#6F6B66",
+    "category": "Stones & Structure",
+    "range": "Formica Lifeseal Worktops"
+  },
+  {
+    "id": "pgb-fls-whi",
+    "name": "White",
+    "code": "PGB-WHI",
+    "finish": "Lifeseal",
+    "hex": "#F4F4F2",
+    "category": "Solid Colours",
+    "range": "Formica Lifeseal Worktops"
+  },
+  {
+    "id": "pgb-fls-dun",
+    "name": "Dunblane Grey",
+    "code": "PGB-DUN",
+    "finish": "Lifeseal",
+    "hex": "#8C8E90",
+    "category": "Solid Colours",
+    "range": "Formica Lifeseal Worktops"
+  },
+  {
+    "id": "pgb-fls-blk",
+    "name": "Black",
+    "code": "PGB-BLK",
+    "finish": "Lifeseal",
+    "hex": "#1C1C1E",
+    "category": "Solid Colours",
+    "range": "Formica Lifeseal Worktops"
+  }
+]

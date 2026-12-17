@@ -1,3 +1,5 @@
+import { Capacitor } from '@capacitor/core';
+
 const DB_NAME = 'builtInSecurityDeviceDB';
 const STORE_NAME = 'device_keys';
 const RECORD_KEY = 'primary_device_identity';
@@ -12,6 +14,17 @@ export interface DeviceIdentityPayload {
 let cachedIdentity: DeviceIdentityPayload | null = null;
 
 function detectDeviceName(): { deviceName: string; platform: string } {
+  if (Capacitor.isNativePlatform()) {
+    const capPlatform = Capacitor.getPlatform();
+    if (capPlatform === 'android') {
+      return { deviceName: 'CABINETORA Android App', platform: 'capacitor-android' };
+    }
+    if (capPlatform === 'ios') {
+      return { deviceName: 'CABINETORA iOS App', platform: 'capacitor-ios' };
+    }
+    return { deviceName: `CABINETORA Mobile (${capPlatform})`, platform: `capacitor-${capPlatform}` };
+  }
+
   const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
   const isStandalone =
     typeof window !== 'undefined' &&

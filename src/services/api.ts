@@ -20,7 +20,18 @@ import {
   SupportTicketStatus,
   UserRole,
 } from '../types';
+import { Capacitor } from '@capacitor/core';
 import { getDeviceIdentityPayload } from './deviceIdentity';
+
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').trim().replace(/\/+$/, '');
+
+export function resolveApiUrl(path: string): string {
+  if (/^https?:\/\//i.test(path)) return path;
+  if (API_BASE_URL) {
+    return `${API_BASE_URL}${path.startsWith('/') ? path : `/${path}`}`;
+  }
+  return path;
+}
 
 export class ApiError extends Error {
   status: number;
@@ -81,7 +92,16 @@ async function request<T>(
   headers.set('X-Device-Name', dev.deviceName);
   headers.set('X-Device-Platform', dev.platform);
 
-  const res = await fetch(path, {
+  const targetUrl = resolveApiUrl(path);
+  if (Capacitor.isNativePlatform() && !API_BASE_URL) {
+    throw new ApiError(
+      'Mobile API server URL is not configured. Rebuild with VITE_API_BASE_URL set to your hosted CABINETORA server URL.',
+      503,
+      'MOBILE_API_URL_MISSING',
+    );
+  }
+
+  const res = await fetch(targetUrl, {
     ...options,
     headers,
   });
