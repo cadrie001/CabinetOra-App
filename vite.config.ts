@@ -6,7 +6,23 @@ import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
+  const isClientOnly = (process.env.CABINETORA_APP || '').trim().toLowerCase() === 'client';
+
+  const rollupInput: Record<string, string> = isClientOnly
+    ? { main: path.resolve(import.meta.dirname, 'index.html') }
+    : {
+        main: path.resolve(import.meta.dirname, 'index.html'),
+        admin: path.resolve(import.meta.dirname, 'admin.html'),
+        support: path.resolve(import.meta.dirname, 'support.html'),
+      };
+
   return {
+    build: {
+      outDir: 'dist',
+      rollupOptions: {
+        input: rollupInput,
+      },
+    },
     plugins: [
       react(),
       tailwindcss(),
@@ -62,8 +78,8 @@ export default defineConfig(() => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,json}'],
-          maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
-          navigateFallbackDenylist: [/^\/api\//],
+          maximumFileSizeToCacheInBytes: 10 * 1024 * 1024,
+          navigateFallbackDenylist: [/^\/api\//, /^\/admin/, /^\/support/],
           runtimeCaching: [
             {
               urlPattern: /^\/api\//,

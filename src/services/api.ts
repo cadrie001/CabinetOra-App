@@ -23,14 +23,32 @@ import {
 import { Capacitor } from '@capacitor/core';
 import { getDeviceIdentityPayload } from './deviceIdentity';
 
-const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').trim().replace(/\/+$/, '');
+function normalizeApiBaseUrl(raw: string | undefined): string {
+  const trimmed = (raw ?? '').trim().replace(/^['"]|['"]$/g, '').replace(/\/+$/, '');
+  if (!trimmed || trimmed.startsWith('MY_')) return '';
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (/^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(trimmed)) {
+    return `http://${trimmed}`;
+  }
+  return `https://${trimmed}`;
+}
+
+const API_BASE_URL = normalizeApiBaseUrl(import.meta.env.VITE_API_BASE_URL);
 
 export function resolveApiUrl(path: string): string {
   if (/^https?:\/\//i.test(path)) return path;
-  if (API_BASE_URL) {
-    return `${API_BASE_URL}${path.startsWith('/') ? path : `/${path}`}`;
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+
+  // In web browsers served by the CABINETORA server, keep same-origin relative paths
+  // so Dev/Preview URLs never hit cross-origin CORS mismatches if VITE_API_BASE_URL is set.
+  if (!Capacitor.isNativePlatform()) {
+    return normalizedPath;
   }
-  return path;
+
+  if (API_BASE_URL) {
+    return `${API_BASE_URL}${normalizedPath}`;
+  }
+  return normalizedPath;
 }
 
 export class ApiError extends Error {
@@ -93,13 +111,6 @@ async function request<T>(
   headers.set('X-Device-Platform', dev.platform);
 
   const targetUrl = resolveApiUrl(path);
-  if (Capacitor.isNativePlatform() && !API_BASE_URL) {
-    throw new ApiError(
-      'Mobile API server URL is not configured. Rebuild with VITE_API_BASE_URL set to your hosted CABINETORA server URL.',
-      503,
-      'MOBILE_API_URL_MISSING',
-    );
-  }
 
   const res = await fetch(targetUrl, {
     ...options,
@@ -222,6 +233,7 @@ export async function apiLogin(params: {
   token?: string;
   user?: AuthUser;
   requiresMfa?: boolean;
+  totpEnabled?: boolean;
   message?: string;
   emailConfigured?: boolean;
   emailSent?: boolean;
@@ -232,6 +244,7 @@ export async function apiLogin(params: {
     token?: string;
     user?: AuthUser;
     requiresMfa?: boolean;
+    totpEnabled?: boolean;
     message?: string;
     emailConfigured?: boolean;
     emailSent?: boolean;
@@ -244,6 +257,22 @@ export async function apiLogin(params: {
     setAuthToken(data.token);
   }
   return data;
+}
+
+export async function apiRequestAdminLoginEmailFallback(
+  email: string,
+  password: string,
+): Promise<{
+  ok: boolean;
+  emailConfigured?: boolean;
+  emailSent?: boolean;
+  message: string;
+  sandboxMfaCode?: string;
+}> {
+  return request('/api/auth/mfa/login-email-fallback', {
+    method: 'POST',
+    body: JSON.stringify({ email, password }),
+  });
 }
 
 export async function apiLogout(): Promise<void> {
@@ -282,12 +311,17 @@ export async function apiConfirmPasswordReset(params: {
   });
 }
 
-export async function apiRequestAdminStepUpMfa(): Promise<{
+export async function apiRequestAdminStepUpMfa(forceEmail = false): Promise<{
   ok: boolean;
+  totpEnabled?: boolean;
+  emailSent?: boolean;
   message: string;
   sandboxMfaCode?: string;
 }> {
-  return request('/api/auth/mfa/stepup/request', { method: 'POST' });
+  return request('/api/auth/mfa/stepup/request', {
+    method: 'POST',
+    body: JSON.stringify({ forceEmail }),
+  });
 }
 
 export async function apiVerifyAdminStepUpMfa(code: string): Promise<{
@@ -303,6 +337,38 @@ export async function apiVerifyAdminStepUpMfa(code: string): Promise<{
   );
   setAdminMfaToken(res.mfaToken);
   return res;
+}
+
+export async function apiSetupAdminTotp(): Promise<{
+  secret: string;
+  otpauthUrl: string;
+}> {
+  return request('/api/auth/mfa/totp/setup', { method: 'POST' });
+}
+
+export async function apiEnableAdminTotp(code: string): Promise<{
+  ok: boolean;
+  mfaToken: string;
+  user: AuthUser;
+}> {
+  const res = await request<{ ok: boolean; mfaToken: string; user: AuthUser }>(
+    '/api/auth/mfa/totp/enable',
+    {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    },
+  );
+  if (res.mfaToken) {
+    setAdminMfaToken(res.mfaToken);
+  }
+  return res;
+}
+
+export async function apiDisableAdminTotp(): Promise<{
+  ok: boolean;
+  user: AuthUser;
+}> {
+  return request('/api/auth/mfa/totp/disable', { method: 'POST' });
 }
 
 // Device Transfers

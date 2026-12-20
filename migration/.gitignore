@@ -1,0 +1,9 @@
+node_modules/
+backups/
+keys/
+*service-account*.json
+*firebase-adminsdk*.json
+auth-export*.json
+users*.json
+*.log
+.env*

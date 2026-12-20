@@ -756,6 +756,7 @@ export interface AuthUser {
   companyId: string | null;
   emailVerified: boolean;
   mfaEnabled: boolean;
+  totpEnabled?: boolean;
   billingTimezone: string;
   status: 'pending_verification' | 'active' | 'suspended' | 'locked';
   company: CompanyProfile;

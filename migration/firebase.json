@@ -1,0 +1,9 @@
+{
+  "firestore": [
+    {
+      "database": "ai-studio-builtindesigner-2aeb8043-fe2b-40fb-9c42-730f179841e5",
+      "rules": "../firestore.rules",
+      "indexes": "../firestore.indexes.json"
+    }
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "name": "cabinetora-firebase-migration",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone migration toolkit from loyal-lead-5hh41 to cabinetora-4849c (never bundled in frontend)",
+  "scripts": {
+    "backup": "node migrate-firestore.mjs --mode=backup",
+    "migrate:dry": "node migrate-firestore.mjs --mode=migrate --dry-run",
+    "migrate": "node migrate-firestore.mjs --mode=migrate",
+    "verify:db": "node migrate-firestore.mjs --mode=verify",
+    "verify:auth": "node verify-auth.mjs",
+    "switch-config": "node switch-config.mjs"
+  },
+  "dependencies": {
+    "firebase-admin": "^13.0.0"
+  }
+}

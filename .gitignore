@@ -7,3 +7,8 @@ coverage/
 .env*
 !.env.example
 .data/
+migration/backups/
+migration/keys/
+migration/node_modules/
+*service-account*.json
+*firebase-adminsdk*.json

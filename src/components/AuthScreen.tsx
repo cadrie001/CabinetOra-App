@@ -27,21 +27,27 @@ import {
   apiLogin,
   apiRegister,
   apiRegisterDevice,
+  apiRequestAdminLoginEmailFallback,
   apiRequestDeviceChange,
   apiRequestPasswordReset,
   apiResendVerification,
   apiSandboxSettlePayment,
   apiVerifyEmail,
 } from '../services/api';
+import { Capacitor } from '@capacitor/core';
 import { getDeviceIdentityPayload } from '../services/deviceIdentity';
+import { firebaseGoogleLogin } from '../services/firebaseBackend';
 import { AuthUser } from '../types';
 import { BrandLogo } from './BrandLogo';
 
+export type PortalAppMode = 'client' | 'admin' | 'support_staff';
+
 interface AuthScreenProps {
   onAuthenticated: (user: AuthUser) => void;
+  lockedPortal?: PortalAppMode;
 }
 
-type LoginRoleToggle = 'client' | 'admin' | 'support_staff';
+type LoginRoleToggle = PortalAppMode;
 type AuthStep =
   | 'auth'
   | 'verify_email'
@@ -54,8 +60,8 @@ type AuthStep =
 
 const REMEMBER_EMAIL_KEY = 'cabinetora_remember_email';
 
-export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
-  const [loginRole, setLoginRole] = useState<LoginRoleToggle>('client');
+export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated, lockedPortal }) => {
+  const [loginRole, setLoginRole] = useState<LoginRoleToggle>(lockedPortal ?? 'client');
   const [mode, setMode] = useState<'login' | 'register'>('login');
   const [step, setStep] = useState<AuthStep>('auth');
 
@@ -87,6 +93,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
   const [verificationCode, setVerificationCode] = useState('');
   const [sandboxCodeHint, setSandboxCodeHint] = useState<string | null>(null);
   const [mfaCode, setMfaCode] = useState('');
+  const [mfaIsTotp, setMfaIsTotp] = useState(false);
   const [sandboxMfaHint, setSandboxMfaHint] = useState<string | null>(null);
 
   const [deviceInfo, setDeviceInfo] = useState<{
@@ -136,10 +143,12 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
       setStep('reset_password_token');
     }
 
-    void apiGetAdminBootstrapStatus()
-      .then((res) => setNeedsAdminBootstrap(res.needsBootstrap))
-      .catch(() => {});
-  }, []);
+    if (!lockedPortal || lockedPortal === 'admin') {
+      void apiGetAdminBootstrapStatus()
+        .then((res) => setNeedsAdminBootstrap(res.needsBootstrap))
+        .catch(() => {});
+    }
+  }, [lockedPortal]);
 
   const persistRememberPreference = (addr: string) => {
     try {
@@ -158,6 +167,21 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
     setInfoMsg(null);
   };
 
+  const handleGoogleSignIn = async () => {
+    resetMessages();
+    setLoading(true);
+    try {
+      const user = await firebaseGoogleLogin();
+      onAuthenticated(user);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Google Sign-In failed. Please try again.',
+      );
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     resetMessages();
@@ -173,6 +197,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
       });
       if (res.requiresMfa) {
         setStep('mfa_login');
+        setMfaIsTotp(Boolean(res.totpEnabled));
         setSandboxMfaHint(res.sandboxMfaCode ?? null);
         setInfoMsg(res.message || 'Enter your 6-digit administrator MFA verification code.');
         return;
@@ -212,7 +237,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
           setStep('device_transfer');
           setError(err.message);
         } else if (err.code === 'ROLE_ACCESS_DENIED') {
-          setError(`${err.message} If you registered as a standard user or company, switch Portal Access to "Client".`);
+          setError(
+            lockedPortal
+              ? `${err.message} Please sign in with an account belonging to this portal or switch to the corresponding CABINETORA app.`
+              : `${err.message} If you registered as a standard user or company, switch Portal Access to "Client".`,
+          );
         } else {
           setError(err.message);
         }
@@ -489,14 +518,18 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
               <span className="text-[#F36C0B] mx-1">•</span> MANUFACTURE
             </div>
             <p className="mt-1.5 text-xs sm:text-sm font-medium text-[#64748B] dark:text-slate-400">
-              Cabinet Design &amp; Manufacturing Software
+              {loginRole === 'admin'
+                ? 'Administrator Console & Licensing Portal'
+                : loginRole === 'support_staff'
+                  ? 'Support Agent Workspace & Escalation Desk'
+                  : 'Cabinet Design & Manufacturing Software'}
             </p>
           </div>
         </div>
 
         <div className="p-5 sm:p-7 space-y-4">
-          {/* Role Toggle (Client default | Admin | Support Staff) */}
-          {step === 'auth' && (
+          {/* Role Toggle shown only when not locked to a dedicated portal app */}
+          {step === 'auth' && !lockedPortal && (
             <div className="space-y-1.5">
               <div className="text-[11px] font-semibold uppercase tracking-wider text-[#64748B] dark:text-slate-400">
                 Portal Access
@@ -605,35 +638,72 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
           {step === 'auth' && !(loginRole === 'admin' && needsAdminBootstrap) && (
             <>
               {loginRole === 'client' && (
-                <div className="grid grid-cols-2 p-1 rounded-xl bg-[#F5F7FA] dark:bg-[#0B1320] border border-[#E2E8F0] dark:border-[#1E2E47]">
+                <div className="space-y-3">
                   <button
                     type="button"
-                    onClick={() => {
-                      setMode('login');
-                      resetMessages();
-                    }}
-                    className={`py-2 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
-                      mode === 'login'
-                        ? 'bg-white dark:bg-[#1A2942] text-[#082D5B] dark:text-white border border-[#E2E8F0] dark:border-[#2A3F63] shadow-xs'
-                        : 'text-[#64748B] dark:text-slate-400 hover:text-[#172B45] dark:hover:text-white'
-                    }`}
+                    disabled={loading}
+                    onClick={handleGoogleSignIn}
+                    className="w-full h-11 rounded-xl border border-[#E2E8F0] dark:border-[#2A3F63] bg-white dark:bg-[#17253B] hover:bg-[#F8FAFC] dark:hover:bg-[#1E304C] text-xs font-semibold text-[#172B45] dark:text-white flex items-center justify-center gap-2.5 shadow-xs transition-colors cursor-pointer disabled:opacity-60"
                   >
-                    Sign In
+                    <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                      <path
+                        fill="#4285F4"
+                        d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
+                      />
+                      <path
+                        fill="#34A853"
+                        d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
+                      />
+                      <path
+                        fill="#FBBC05"
+                        d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"
+                      />
+                      <path
+                        fill="#EA4335"
+                        d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"
+                      />
+                    </svg>
+                    <span>Continue with Google (Firebase Cloud)</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMode('register');
-                      resetMessages();
-                    }}
-                    className={`py-2 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
-                      mode === 'register'
-                        ? 'bg-white dark:bg-[#1A2942] text-[#082D5B] dark:text-white border border-[#E2E8F0] dark:border-[#2A3F63] shadow-xs'
-                        : 'text-[#64748B] dark:text-slate-400 hover:text-[#172B45] dark:hover:text-white'
-                    }`}
-                  >
-                    Create Account
-                  </button>
+
+                  <div className="relative flex items-center py-0.5">
+                    <div className="flex-grow border-t border-[#E2E8F0] dark:border-[#1E2E47]" />
+                    <span className="mx-3 text-[10px] font-semibold uppercase tracking-wider text-[#64748B] dark:text-slate-400">
+                      or email account
+                    </span>
+                    <div className="flex-grow border-t border-[#E2E8F0] dark:border-[#1E2E47]" />
+                  </div>
+
+                  <div className="grid grid-cols-2 p-1 rounded-xl bg-[#F5F7FA] dark:bg-[#0B1320] border border-[#E2E8F0] dark:border-[#1E2E47]">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMode('login');
+                        resetMessages();
+                      }}
+                      className={`py-2 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
+                        mode === 'login'
+                          ? 'bg-white dark:bg-[#1A2942] text-[#082D5B] dark:text-white border border-[#E2E8F0] dark:border-[#2A3F63] shadow-xs'
+                          : 'text-[#64748B] dark:text-slate-400 hover:text-[#172B45] dark:hover:text-white'
+                      }`}
+                    >
+                      Sign In
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMode('register');
+                        resetMessages();
+                      }}
+                      className={`py-2 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
+                        mode === 'register'
+                          ? 'bg-white dark:bg-[#1A2942] text-[#082D5B] dark:text-white border border-[#E2E8F0] dark:border-[#2A3F63] shadow-xs'
+                          : 'text-[#64748B] dark:text-slate-400 hover:text-[#172B45] dark:hover:text-white'
+                      }`}
+                    >
+                      Create Account
+                    </button>
+                  </div>
                 </div>
               )}
 
@@ -983,6 +1053,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
                 <KeyRound className="w-4 h-4 text-[#F36C0B]" />
                 <span>Administrator Multi-Factor Authentication</span>
               </div>
+              <p className="text-xs text-[#64748B] dark:text-slate-400">
+                {mfaIsTotp
+                  ? 'Open your authenticator app (Google Authenticator, Authy, 1Password, or Apple Passwords) and enter the current 6-digit code.'
+                  : 'Enter the 6-digit verification code sent to your administrator email address.'}
+              </p>
               {sandboxMfaHint && (
                 <div className="p-2.5 rounded-xl bg-[#F5F7FA] dark:bg-[#0B1320] border border-[#E2E8F0] dark:border-[#1E2E47] text-[11px] font-mono flex items-center justify-between">
                   <span>
@@ -999,10 +1074,13 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
               )}
               <input
                 type="text"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                maxLength={6}
                 required
                 value={mfaCode}
                 onChange={(e) => setMfaCode(e.target.value)}
-                placeholder="Enter 6-digit MFA code"
+                placeholder={mfaIsTotp ? '6-digit authenticator code' : '6-digit MFA code'}
                 className={`${inputBaseClass} px-3.5 font-mono tracking-widest`}
               />
               <button
@@ -1012,16 +1090,42 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
               >
                 {loading ? 'Verifying MFA...' : 'Complete Administrator Sign In'}
               </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setStep('auth');
-                  setMfaCode('');
-                }}
-                className="text-xs text-[#64748B] hover:underline cursor-pointer"
-              >
-                ← Back
-              </button>
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStep('auth');
+                    setMfaCode('');
+                    setMfaIsTotp(false);
+                    setSandboxMfaHint(null);
+                  }}
+                  className="text-[#64748B] hover:underline cursor-pointer"
+                >
+                  ← Back
+                </button>
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={async () => {
+                    resetMessages();
+                    setLoading(true);
+                    try {
+                      const fb = await apiRequestAdminLoginEmailFallback(email.trim(), password);
+                      setSandboxMfaHint(fb.sandboxMfaCode ?? null);
+                      setInfoMsg(fb.message);
+                    } catch (err) {
+                      setError(
+                        err instanceof ApiError ? err.message : 'Unable to send backup email code.',
+                      );
+                    } finally {
+                      setLoading(false);
+                    }
+                  }}
+                  className="font-semibold text-[#0756A5] dark:text-sky-400 hover:underline cursor-pointer disabled:opacity-50"
+                >
+                  {mfaIsTotp ? 'Send Email Backup Code instead' : 'Resend Email MFA Code'}
+                </button>
+              </div>
             </form>
           )}
 
@@ -1245,6 +1349,33 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
           )}
         </div>
       </div>
+
+      {!Capacitor.isNativePlatform() && step === 'auth' && loginRole !== 'client' && (
+        <nav
+          aria-label="CABINETORA Web Portals"
+          className="mt-5 flex items-center justify-center gap-3 text-xs text-[#64748B] dark:text-slate-400"
+        >
+          {(
+            [
+              { role: 'client', href: '/', label: 'Client Designer' },
+              { role: 'admin', href: '/admin', label: 'Admin Web Console' },
+              { role: 'support_staff', href: '/support', label: 'Support Web Desk' },
+            ] as const
+          )
+            .filter((item) => item.role !== loginRole)
+            .map((item, idx) => (
+              <React.Fragment key={item.role}>
+                {idx > 0 && <span aria-hidden="true">·</span>}
+                <a
+                  href={item.href}
+                  className="hover:text-[#082D5B] dark:hover:text-white hover:underline underline-offset-4 transition-colors whitespace-nowrap"
+                >
+                  {item.label}
+                </a>
+              </React.Fragment>
+            ))}
+        </nav>
+      )}
 
       {/* Responsive Legal Policy Modal (Terms of Service / Privacy Policy) */}
       {legalDocModal && (

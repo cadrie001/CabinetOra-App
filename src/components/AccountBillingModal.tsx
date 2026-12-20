@@ -10,6 +10,13 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
+import { auth } from '../firebase';
+import {
+  fsGetDevices,
+  fsGetNotifications,
+  fsMarkNotificationRead,
+  isFirebaseSessionActive,
+} from '../services/firebaseBackend';
 import {
   ApiError,
   apiCalculateCompanyPricing,
@@ -18,6 +25,7 @@ import {
   apiGetCompanyDashboard,
   apiGetDeviceStatus,
   apiGetNotifications,
+  apiGetPricing,
   apiInviteCompanyEmployee,
   apiMarkNotificationRead,
   apiRevokeCompanyMember,
@@ -88,6 +96,18 @@ export const AccountBillingModal: React.FC<AccountBillingModalProps> = ({
 
   const refreshData = useCallback(async () => {
     try {
+      if (isFirebaseSessionActive() && auth.currentUser) {
+        const [pricingRes, fbDevices, fbNotifs] = await Promise.all([
+          apiGetPricing().catch(() => null),
+          fsGetDevices(auth.currentUser.uid),
+          fsGetNotifications(auth.currentUser.uid),
+        ]);
+        if (pricingRes?.pricing) setPricing(pricingRes.pricing);
+        setDevices(fbDevices);
+        setNotifications(fbNotifs);
+        return;
+      }
+
       const [bill, dev, ntf] = await Promise.all([
         apiGetBillingSummary(),
         apiGetDeviceStatus(),
@@ -120,6 +140,10 @@ export const AccountBillingModal: React.FC<AccountBillingModalProps> = ({
 
   useEffect(() => {
     const seats = selectedPkg === 'pkg_5' ? 5 : selectedPkg === 'pkg_10' ? 10 : customSeats;
+    const hasNativeApiBase = Boolean((import.meta.env.VITE_API_BASE_URL ?? '').trim());
+    if (isFirebaseSessionActive() && !hasNativeApiBase) {
+      return;
+    }
     void apiCalculateCompanyPricing(selectedPkg, seats, billingCycle)
       .then((res) => setPkgBreakdown(res.breakdown))
       .catch(() => {});
@@ -742,11 +766,15 @@ export const AccountBillingModal: React.FC<AccountBillingModalProps> = ({
                 <span className="text-xs font-bold">Account &amp; Security Notifications</span>
                 <button
                   type="button"
-                  onClick={() =>
-                    void apiMarkNotificationRead().then(() =>
+                  onClick={() => {
+                    const markPromise =
+                      isFirebaseSessionActive() && auth.currentUser
+                        ? fsMarkNotificationRead(auth.currentUser.uid)
+                        : apiMarkNotificationRead();
+                    void markPromise.then(() =>
                       setNotifications((prev) => prev.map((n) => ({ ...n, read: true }))),
-                    )
-                  }
+                    );
+                  }}
                   className="inline-flex items-center gap-1 text-xs font-semibold text-[#0756A5] dark:text-[#F36C0B] hover:underline cursor-pointer"
                 >
                   <Check className="w-3.5 h-3.5" />

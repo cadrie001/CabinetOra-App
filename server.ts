@@ -12,6 +12,7 @@ import type {
 } from './src/types.ts';
 import { runAiFirstResponder } from './server/aiSupport.ts';
 import { isEmailTransportConfigured, sendTransactionalEmail } from './server/email.ts';
+import { buildOtpAuthUri, generateTotpSecret, verifyTotpCode } from './server/totp.ts';
 import {
   SESSION_SECRET,
   MAX_LOGO_CHARS,
@@ -1346,9 +1347,20 @@ async function startServer() {
       return;
     }
 
-    // Admin MFA enforcement
+    // Admin MFA enforcement (Authenticator TOTP or single-use Email OTP)
     if (actualRole === 'admin') {
+      const hasTotp = Boolean(user.totpEnabled && user.totpSecret);
       if (!mfaCodeInput) {
+        if (hasTotp) {
+          res.json({
+            requiresMfa: true,
+            totpEnabled: true,
+            emailConfigured: isEmailTransportConfigured(),
+            emailSent: false,
+            message: 'Enter the 6-digit code from your Authenticator app.',
+          });
+          return;
+        }
         const mfaCode = generateNumericCode(6);
         user.mfaCodeHash = hashOpaqueToken(mfaCode);
         user.mfaExpiresAt = new Date(Date.now() + 10 * 60_000).toISOString();
@@ -1363,6 +1375,7 @@ async function startServer() {
         saveStore(store);
         res.json({
           requiresMfa: true,
+          totpEnabled: false,
           emailConfigured: emailDelivery.configured,
           emailSent: emailDelivery.sent,
           message: emailDelivery.sent
@@ -1373,8 +1386,16 @@ async function startServer() {
         return;
       }
 
+      const totpMatch =
+        hasTotp && user.totpSecret ? verifyTotpCode(user.totpSecret, mfaCodeInput) : false;
       const expMs = user.mfaExpiresAt ? new Date(user.mfaExpiresAt).getTime() : 0;
-      if (!user.mfaCodeHash || hashOpaqueToken(mfaCodeInput) !== user.mfaCodeHash || Date.now() > expMs) {
+      const emailOtpMatch = Boolean(
+        user.mfaCodeHash &&
+          hashOpaqueToken(mfaCodeInput) === user.mfaCodeHash &&
+          Date.now() <= expMs,
+      );
+
+      if (!totpMatch && !emailOtpMatch) {
         appendAuditLog(store, {
           actorUserId: user.id,
           actorEmail: user.email,
@@ -1388,8 +1409,10 @@ async function startServer() {
         res.status(401).json({ error: 'Invalid or expired MFA verification code.' });
         return;
       }
-      user.mfaCodeHash = null;
-      user.mfaExpiresAt = null;
+      if (emailOtpMatch) {
+        user.mfaCodeHash = null;
+        user.mfaExpiresAt = null;
+      }
     }
 
     if (!devInfo.installationId) {
@@ -1533,6 +1556,44 @@ async function startServer() {
     res.json({ user: buildPublicUser(store, user) });
   });
 
+  // Admin MFA email backup code request during login (when credentials match)
+  app.post('/api/auth/mfa/login-email-fallback', async (req, res) => {
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const rateKey = `mfa_fallback:${req.ip}:${email}`;
+    if (!checkRateLimit(rateKey, 6, 15 * 60_000)) {
+      res.status(429).json({ error: 'Too many MFA code requests. Please wait a few minutes.' });
+      return;
+    }
+    const store = ensureStore();
+    const user = store.users.find((u) => u.email === email);
+    if (!user || getUserEffectiveRole(store, user) !== 'admin' || !verifyPassword(password, user.passwordSalt, user.passwordHash)) {
+      res.status(401).json({ error: 'Invalid administrator credentials.' });
+      return;
+    }
+    const code = generateNumericCode(6);
+    user.mfaCodeHash = hashOpaqueToken(code);
+    user.mfaExpiresAt = new Date(Date.now() + 10 * 60_000).toISOString();
+    const emailDelivery = await deliverAuthEmail(store, {
+      userId: user.id,
+      recipientEmail: user.email,
+      category: 'admin_mfa',
+      subject: 'CABINETORA Administrator Backup MFA Code',
+      bodyPreview: `Your single-use CABINETORA administrator MFA backup code is:\n\n${code}\n\nThis code expires in 10 minutes.`,
+      channels: ['email'],
+    });
+    saveStore(store);
+    res.json({
+      ok: true,
+      emailConfigured: emailDelivery.configured,
+      emailSent: emailDelivery.sent,
+      message: emailDelivery.sent
+        ? `Backup 6-digit MFA code sent to ${user.email}.`
+        : 'Backup 6-digit MFA code generated.',
+      ...(IS_NON_PROD && !emailDelivery.sent ? { sandboxMfaCode: code } : {}),
+    });
+  });
+
   // Admin MFA step-up challenge & verify for sensitive actions
   app.post(
     '/api/auth/mfa/stepup/request',
@@ -1543,6 +1604,18 @@ async function startServer() {
       const user = store.users.find((u) => u.id === req.userId);
       if (!user) {
         res.status(401).json({ error: 'Account not found.' });
+        return;
+      }
+      const hasTotp = Boolean(user.totpEnabled && user.totpSecret);
+      const forceEmail = Boolean(req.body?.forceEmail);
+      if (hasTotp && !forceEmail) {
+        res.json({
+          ok: true,
+          totpEnabled: true,
+          emailConfigured: isEmailTransportConfigured(),
+          emailSent: false,
+          message: 'Enter the 6-digit code from your Authenticator app to unlock sensitive admin actions for 5 minutes.',
+        });
         return;
       }
       const code = generateNumericCode(6);
@@ -1559,6 +1632,7 @@ async function startServer() {
       saveStore(store);
       res.json({
         ok: true,
+        totpEnabled: hasTotp,
         emailConfigured: emailDelivery.configured,
         emailSent: emailDelivery.sent,
         message: emailDelivery.sent
@@ -1581,16 +1655,122 @@ async function startServer() {
         res.status(401).json({ error: 'Account not found.' });
         return;
       }
+      const totpMatch = Boolean(
+        user.totpEnabled && user.totpSecret && verifyTotpCode(user.totpSecret, code),
+      );
       const expMs = user.mfaExpiresAt ? new Date(user.mfaExpiresAt).getTime() : 0;
-      if (!user.mfaCodeHash || hashOpaqueToken(code) !== user.mfaCodeHash || Date.now() > expMs) {
+      const emailOtpMatch = Boolean(
+        user.mfaCodeHash && hashOpaqueToken(code) === user.mfaCodeHash && Date.now() <= expMs,
+      );
+      if (!totpMatch && !emailOtpMatch) {
         res.status(401).json({ error: 'Invalid or expired MFA code.' });
         return;
       }
-      user.mfaCodeHash = null;
-      user.mfaExpiresAt = null;
+      if (emailOtpMatch) {
+        user.mfaCodeHash = null;
+        user.mfaExpiresAt = null;
+      }
       const mfaToken = signMfaStepUp(user.id, req.sessionId!);
       saveStore(store);
       res.json({ mfaToken, expiresInSeconds: 300 });
+    },
+  );
+
+  // Admin Authenticator App (TOTP 2FA) Enrollment Routes
+  app.post(
+    '/api/auth/mfa/totp/setup',
+    requireAuth,
+    requireRole('admin'),
+    (req: AuthedRequest, res) => {
+      const store = ensureStore();
+      const user = store.users.find((u) => u.id === req.userId);
+      if (!user) {
+        res.status(401).json({ error: 'Account not found.' });
+        return;
+      }
+      const secret = generateTotpSecret(20);
+      user.totpPendingSecret = secret;
+      saveStore(store);
+      res.json({
+        secret,
+        otpauthUrl: buildOtpAuthUri({
+          email: user.email,
+          secret,
+          issuer: 'CABINETORA Admin',
+        }),
+      });
+    },
+  );
+
+  app.post(
+    '/api/auth/mfa/totp/enable',
+    requireAuth,
+    requireRole('admin'),
+    (req: AuthedRequest, res) => {
+      const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+      const store = ensureStore();
+      const user = store.users.find((u) => u.id === req.userId);
+      if (!user || !user.totpPendingSecret) {
+        res.status(400).json({ error: 'Start Authenticator setup before verifying a code.' });
+        return;
+      }
+      if (!verifyTotpCode(user.totpPendingSecret, code)) {
+        res.status(401).json({ error: 'Invalid 6-digit Authenticator code. Check device clock and try again.' });
+        return;
+      }
+      user.totpSecret = user.totpPendingSecret;
+      user.totpPendingSecret = null;
+      user.totpEnabled = true;
+      user.mfaEnabled = true;
+      const mfaToken = signMfaStepUp(user.id, req.sessionId!);
+      appendAuditLog(store, {
+        actorUserId: user.id,
+        actorEmail: user.email,
+        actorRole: 'admin',
+        eventType: 'ADMIN_TOTP_ENABLED',
+        severity: 'info',
+        summary: 'Administrator Authenticator App (TOTP 2FA) enabled',
+        details: 'RFC 6238 Authenticator App verification activated on admin account.',
+      });
+      saveStore(store);
+      res.json({
+        ok: true,
+        mfaToken,
+        user: buildPublicUser(store, user),
+      });
+    },
+  );
+
+  app.post(
+    '/api/auth/mfa/totp/disable',
+    requireAuth,
+    requireRole('admin'),
+    checkMfaStepUp,
+    (req: AuthedRequest, res) => {
+      const store = ensureStore();
+      const user = store.users.find((u) => u.id === req.userId);
+      if (!user) {
+        res.status(401).json({ error: 'Account not found.' });
+        return;
+      }
+      user.totpEnabled = false;
+      user.totpSecret = null;
+      user.totpPendingSecret = null;
+      user.mfaEnabled = true;
+      appendAuditLog(store, {
+        actorUserId: user.id,
+        actorEmail: user.email,
+        actorRole: 'admin',
+        eventType: 'ADMIN_TOTP_DISABLED',
+        severity: 'warning',
+        summary: 'Administrator Authenticator App (TOTP 2FA) removed',
+        details: 'Account reverted to single-use Email OTP MFA.',
+      });
+      saveStore(store);
+      res.json({
+        ok: true,
+        user: buildPublicUser(store, user),
+      });
     },
   );
 
@@ -3758,6 +3938,18 @@ async function startServer() {
   const httpServer = http.createServer(app);
 
   if (process.env.NODE_ENV !== 'production') {
+    app.use((req, _res, next) => {
+      if (req.method === 'GET') {
+        if (req.path === '/admin' || req.path.startsWith('/admin/')) {
+          req.url = '/admin.html';
+        } else if (req.path === '/support' || req.path.startsWith('/support/')) {
+          req.url = '/support.html';
+        } else if (req.path === '/client' || req.path.startsWith('/client/')) {
+          req.url = '/index.html';
+        }
+      }
+      next();
+    });
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
@@ -3771,6 +3963,12 @@ async function startServer() {
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
+    app.get(['/admin', '/admin/*'], (_req, res) => {
+      res.sendFile(path.join(distDir, 'admin.html'));
+    });
+    app.get(['/support', '/support/*'], (_req, res) => {
+      res.sendFile(path.join(distDir, 'support.html'));
+    });
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });

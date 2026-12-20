@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Capacitor } from '@capacitor/core';
 import {
   Box,
   ChevronDown,
@@ -15,7 +16,6 @@ import {
   Sun,
   Undo2,
 } from 'lucide-react';
-import { AdminDashboard } from './components/AdminDashboard';
 import { AuthScreen } from './components/AuthScreen';
 import { BrandLogo } from './components/BrandLogo';
 import { Canvas2D } from './components/Canvas2D';
@@ -31,7 +31,6 @@ import { QuoteView } from './components/QuoteView';
 import { SettingsView } from './components/SettingsView';
 import { SubscriptionModal } from './components/SubscriptionModal';
 import { SupportChatWidget } from './components/SupportChatWidget';
-import { SupportDashboard } from './components/SupportDashboard';
 import { Viewport3D } from './components/Viewport3D';
 import {
   DEFAULT_PG_BISON_COLORS,
@@ -43,6 +42,19 @@ import {
 } from './data/pgBisonColors';
 import { buildCuttingReportForProjects } from './engine/cuttingList';
 import { getCabinetTotalFootprint } from './engine/geometry';
+import { onAuthStateChanged } from 'firebase/auth';
+import { auth } from './firebase';
+import {
+  firebaseLogout,
+  fsDeleteProject,
+  fsGetPalettes,
+  fsListProjects,
+  fsSavePalettes,
+  fsSaveProject,
+  fsUpdateCompanyProfile,
+  isFirebaseSessionActive,
+  syncFirebaseUserRecord,
+} from './services/firebaseBackend';
 import {
   ApiError,
   apiDeleteProject,
@@ -168,6 +180,23 @@ export default function App() {
     loadAllProjects().catch(() => {});
   }, []);
 
+  // Auth Readiness Gate: restore persistent Firebase Auth session on startup
+  const [authReady, setAuthReady] = useState(false);
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (fbUser) => {
+      if (fbUser && fbUser.emailVerified) {
+        try {
+          const user = await syncFirebaseUserRecord(fbUser);
+          await handleAuthenticated(user);
+        } catch (err) {
+          console.error('Firebase session restore failed:', err);
+        }
+      }
+      setAuthReady(true);
+    });
+    return unsub;
+  }, []);
+
   const activeProject = useMemo(() => {
     return (
       projects.find((p) => p.id === activeProjectIdState) ??
@@ -193,6 +222,12 @@ export default function App() {
       saveProject(proj);
       if (!authUser) return true;
       try {
+        if (isFirebaseSessionActive() && auth.currentUser) {
+          const updatedUser = await fsSaveProject(auth.currentUser.uid, proj);
+          setAuthUser(updatedUser);
+          setSaveBanner(null);
+          return true;
+        }
         const res = await apiSaveProject(proj);
         setAuthUser(res.user);
         setSaveBanner(null);
@@ -205,6 +240,8 @@ export default function App() {
           return false;
         }
         if (err instanceof ApiError) {
+          setSaveBanner(err.message);
+        } else if (err instanceof Error) {
           setSaveBanner(err.message);
         }
         return false;
@@ -232,9 +269,10 @@ export default function App() {
       return;
     }
     try {
+      const useFb = isFirebaseSessionActive() && auth.currentUser;
       const [cloudProjects, cloudPalettes] = await Promise.all([
-        apiListProjects(),
-        apiGetPalettes(),
+        useFb && auth.currentUser ? fsListProjects(auth.currentUser.uid) : apiListProjects(),
+        useFb && auth.currentUser ? fsGetPalettes(auth.currentUser.uid) : apiGetPalettes(),
       ]);
       if (cloudPalettes && cloudPalettes.length > 0) {
         setColors(cloudPalettes);
@@ -258,7 +296,11 @@ export default function App() {
 
   const handleLogout = () => {
     if (cloudSaveTimerRef.current) clearTimeout(cloudSaveTimerRef.current);
-    void apiLogout();
+    if (isFirebaseSessionActive()) {
+      void firebaseLogout();
+    } else {
+      void apiLogout();
+    }
     setAuthToken(null);
     setAuthUser(null);
     setScreen('auth');
@@ -267,8 +309,13 @@ export default function App() {
 
   const handleSaveCompany = async (patch: Partial<CompanyProfile>) => {
     if (!authUser) return;
-    const res = await apiUpdateCompany(patch);
-    setAuthUser(res.user);
+    if (isFirebaseSessionActive() && auth.currentUser) {
+      const updatedUser = await fsUpdateCompanyProfile(auth.currentUser.uid, patch);
+      setAuthUser(updatedUser);
+    } else {
+      const res = await apiUpdateCompany(patch);
+      setAuthUser(res.user);
+    }
     // Sync active project costing business name if present
     if (patch.organisationName && projects.length > 0) {
       mutateActiveProject(
@@ -487,7 +534,11 @@ export default function App() {
     setColors(next);
     saveColorLibrary(next);
     if (authUser) {
-      void apiSavePalettes(next).catch(() => {});
+      if (isFirebaseSessionActive() && auth.currentUser) {
+        void fsSavePalettes(auth.currentUser.uid, next).catch(() => {});
+      } else {
+        void apiSavePalettes(next).catch(() => {});
+      }
     }
   };
 
@@ -680,9 +731,15 @@ export default function App() {
     deleteProjectById(id);
     setExtraProjectIds((prev) => prev.filter((eid) => eid !== id));
     if (authUser) {
-      void apiDeleteProject(id)
-        .then((res) => setAuthUser(res.user))
-        .catch(() => {});
+      if (isFirebaseSessionActive() && auth.currentUser) {
+        void fsDeleteProject(auth.currentUser.uid, id)
+          .then((user) => setAuthUser(user))
+          .catch(() => {});
+      } else {
+        void apiDeleteProject(id)
+          .then((res) => setAuthUser(res.user))
+          .catch(() => {});
+      }
     }
     setProjects((list) => {
       const next = list.filter((p) => p.id !== id);
@@ -702,17 +759,57 @@ export default function App() {
     });
   };
 
+  if (!authReady) {
+    return (
+      <div className="min-h-screen bg-[#F5F7FA] dark:bg-[#0B1320] flex flex-col items-center justify-center p-6">
+        <BrandLogo variant="full" showTagline={false} />
+        <p className="mt-4 text-xs font-medium text-[#64748B] dark:text-slate-400">
+          Connecting to Firebase workspace...
+        </p>
+      </div>
+    );
+  }
+
   if (!authUser || screen === 'auth') {
-    return <AuthScreen onAuthenticated={handleAuthenticated} />;
+    return <AuthScreen lockedPortal="client" onAuthenticated={handleAuthenticated} />;
   }
 
-  // Verified Backend Role Routing
-  if (authUser.role === 'admin') {
-    return <AdminDashboard user={authUser} onLogout={handleLogout} />;
-  }
-
-  if (authUser.role === 'support_staff') {
-    return <SupportDashboard user={authUser} onLogout={handleLogout} />;
+  if (authUser.role === 'admin' || authUser.role === 'support_staff') {
+    const portalHref = authUser.role === 'admin' ? '/admin' : '/support';
+    const portalLabel = authUser.role === 'admin' ? 'Admin Web Console' : 'Support Web Desk';
+    const isNative = Capacitor.isNativePlatform();
+    return (
+      <div className="min-h-screen bg-[#F5F7FA] dark:bg-[#0B1320] text-[#172B45] dark:text-slate-100 flex items-center justify-center p-6">
+        <div className="max-w-md w-full rounded-2xl border border-[#E2E8F0] dark:border-[#1E2E47] bg-white dark:bg-[#111C2E] p-6 text-center space-y-4">
+          <div className="flex justify-center">
+            <BrandLogo variant="compact" />
+          </div>
+          <h2 className="text-sm font-bold text-[#082D5B] dark:text-white">
+            Web Portal Required for Staff Accounts
+          </h2>
+          <p className="text-xs text-[#64748B] dark:text-slate-400 leading-relaxed">
+            This mobile/client application is for CABINETORA clients only. Please access the {portalLabel} in your web browser, or sign out to log in with a Client account.
+          </p>
+          <div className="flex items-center justify-center gap-3 pt-1">
+            {!isNative && (
+              <a
+                href={portalHref}
+                className="px-4 py-2 rounded-xl bg-[#082D5B] hover:bg-[#0756A5] text-white text-xs font-semibold"
+              >
+                Open {portalLabel}
+              </a>
+            )}
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="px-4 py-2 rounded-xl border border-[#E2E8F0] dark:border-[#1E2E47] text-xs font-semibold cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800"
+            >
+              Sign Out
+            </button>
+          </div>
+        </div>
+      </div>
+    );
   }
 
   if (screen === 'menu') {

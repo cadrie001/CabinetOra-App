@@ -65,6 +65,9 @@ export interface StoredUser {
   mfaEnabled: boolean;
   mfaCodeHash: string | null;
   mfaExpiresAt: string | null;
+  totpEnabled?: boolean;
+  totpSecret?: string | null;
+  totpPendingSecret?: string | null;
   billingTimezone: string;
   status: 'pending_verification' | 'active' | 'suspended' | 'locked';
   failedLoginAttempts: number;
@@ -635,6 +638,7 @@ export function buildPublicUser(store: StoreSchema, user: StoredUser): AuthUser 
     companyId: user.companyId,
     emailVerified: user.emailVerified,
     mfaEnabled: user.mfaEnabled,
+    totpEnabled: Boolean(user.totpEnabled && user.totpSecret),
     billingTimezone: user.billingTimezone || 'UTC',
     status: user.status,
     company: user.company,
@@ -721,19 +725,54 @@ export function sanitizeSupportCategory(val: unknown): SupportCategory {
 }
 
 export function seedInitialAdminIfConfigured(store: StoreSchema): void {
-  const existingAdmin = store.users.some((u) => getUserEffectiveRole(store, u) === 'admin');
-  if (existingAdmin) return;
   const bootstrapPassword = process.env.ADMIN_BOOTSTRAP_PASSWORD?.trim();
-  if (!bootstrapPassword || bootstrapPassword.length < 10) return;
+  if (!bootstrapPassword || bootstrapPassword.length < 8) return;
 
-  const salt = crypto.randomBytes(16).toString('hex');
+  const email = (process.env.ADMIN_BOOTSTRAP_EMAIL || 'admin@takelight.co.za')
+    .trim()
+    .toLowerCase();
+  if (!email || !email.includes('@')) return;
+
   const now = new Date().toISOString();
+  const salt = crypto.randomBytes(16).toString('hex');
+  const existingByEmail = store.users.find((u) => u.email === email);
+
+  if (existingByEmail) {
+    existingByEmail.role = 'admin';
+    existingByEmail.emailVerified = true;
+    existingByEmail.mfaEnabled = true;
+    existingByEmail.status = 'active';
+    existingByEmail.failedLoginAttempts = 0;
+    existingByEmail.lockedUntil = null;
+    existingByEmail.passwordSalt = salt;
+    existingByEmail.passwordHash = hashPassword(bootstrapPassword, salt);
+
+    if (!store.userRoles.some((r) => r.userId === existingByEmail.id && r.role === 'admin')) {
+      store.userRoles.push({
+        userId: existingByEmail.id,
+        role: 'admin',
+        assignedBy: 'bootstrap_env',
+        assignedAt: now,
+      });
+    }
+    appendAuditLog(store, {
+      actorUserId: existingByEmail.id,
+      actorEmail: email,
+      actorRole: 'admin',
+      eventType: 'ADMIN_BOOTSTRAP_SYNCED',
+      severity: 'info',
+      summary: 'Administrator credentials synced from environment bootstrap secrets',
+      details: 'MFA enabled on administrator account.',
+    });
+    saveStore(store);
+    return;
+  }
+
   const adminId = `usr_${crypto.randomUUID()}`;
-  const email = (process.env.ADMIN_BOOTSTRAP_EMAIL || 'admin@takelight.co.za').trim().toLowerCase();
   const adminUser: StoredUser = {
     id: adminId,
     email,
-    fullName: 'Takelight Platform Admin',
+    fullName: 'CABINETORA Platform Admin',
     phone: '',
     role: 'admin',
     accountType: 'individual',
@@ -753,7 +792,7 @@ export function seedInitialAdminIfConfigured(store: StoreSchema): void {
     passwordSalt: salt,
     passwordHash: hashPassword(bootstrapPassword, salt),
     company: {
-      organisationName: 'Takelight Cabinet Software',
+      organisationName: 'CABINETORA Administration',
       details: 'Platform Administration',
       phone: '',
       email,

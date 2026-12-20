@@ -1,5 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { LifeBuoy, MessageSquare, Send, UserRoundCheck, X } from 'lucide-react';
+import { auth } from '../firebase';
+import {
+  fsAppendTicketMessage,
+  fsCreateSupportTicket,
+  fsGetMyTickets,
+  isFirebaseSessionActive,
+} from '../services/firebaseBackend';
 import {
   ApiError,
   apiEscalateToHuman,
@@ -48,6 +55,25 @@ export const SupportChatWidget: React.FC<SupportChatWidgetProps> = ({
 
   const syncTickets = async () => {
     try {
+      if (isFirebaseSessionActive() && auth.currentUser) {
+        const list = await fsGetMyTickets(auth.currentUser.uid);
+        const latest = list.find((t) => t.status !== 'Closed') ?? null;
+        setActiveTicket(latest);
+        if (latest?.messages && latest.messages.length > 0) {
+          setMessages([
+            WELCOME_GREETING,
+            ...latest.messages.map((m) => ({
+              id: m.id,
+              senderRole: m.senderRole,
+              senderName: m.senderName,
+              body: m.body,
+              createdAt: m.createdAt,
+            })),
+          ]);
+        }
+        return;
+      }
+
       const res = await apiGetMyTickets();
       if (res.activeHumanTicket) {
         setActiveTicket(res.activeHumanTicket);
@@ -98,6 +124,30 @@ export const SupportChatWidget: React.FC<SupportChatWidgetProps> = ({
     setSending(true);
 
     try {
+      if (isFirebaseSessionActive() && auth.currentUser) {
+        if (activeTicket) {
+          await fsAppendTicketMessage({
+            uid: auth.currentUser.uid,
+            ticketId: activeTicket.id,
+            senderName: auth.currentUser.displayName || auth.currentUser.email || 'Customer',
+            body: trimmed,
+          });
+        } else {
+          const created = await fsCreateSupportTicket({
+            uid: auth.currentUser.uid,
+            email: auth.currentUser.email || 'user@cabinetora.local',
+            name: auth.currentUser.displayName || 'Customer',
+            category: 'general',
+            subject: trimmed.slice(0, 80),
+            message: trimmed,
+            reason: 'Submitted from Firebase Cloud Support Chat.',
+          });
+          setActiveTicket(created);
+        }
+        await syncTickets();
+        return;
+      }
+
       const aiHistory = messages
         .filter((m) => m.id !== 'welcome_greeting' && (m.senderRole === 'customer' || m.senderRole === 'ai'))
         .map((m) => ({
@@ -146,6 +196,22 @@ export const SupportChatWidget: React.FC<SupportChatWidgetProps> = ({
     setErrorBanner(null);
     setSending(true);
     try {
+      if (isFirebaseSessionActive() && auth.currentUser) {
+        const created = await fsCreateSupportTicket({
+          uid: auth.currentUser.uid,
+          email: auth.currentUser.email || 'user@cabinetora.local',
+          name: auth.currentUser.displayName || 'Customer',
+          category: 'general',
+          subject: 'Human Support Request',
+          message: input.trim() || 'Customer requested a human support representative.',
+          reason: 'Customer clicked Transfer to Human Agent.',
+        });
+        setInput('');
+        setActiveTicket(created);
+        await syncTickets();
+        return;
+      }
+
       const aiHistory = messages
         .filter((m) => m.id !== 'welcome_greeting' && (m.senderRole === 'customer' || m.senderRole === 'ai'))
         .map((m) => ({

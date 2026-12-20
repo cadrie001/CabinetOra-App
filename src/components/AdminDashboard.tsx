@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import QRCode from 'qrcode';
 import {
   BarChart3,
   Building2,
+  Copy,
   CreditCard,
   KeyRound,
   LifeBuoy,
@@ -12,6 +14,7 @@ import {
   Sliders,
   Smartphone,
   Users,
+  X,
 } from 'lucide-react';
 import {
   ApiError,
@@ -22,7 +25,10 @@ import {
   apiAdminUpdateCompanySeats,
   apiAdminUpdatePricing,
   apiAdminUpdateUserStatus,
+  apiDisableAdminTotp,
+  apiEnableAdminTotp,
   apiRequestAdminStepUpMfa,
+  apiSetupAdminTotp,
   apiVerifyAdminStepUpMfa,
   getAdminMfaToken,
 } from '../services/api';
@@ -83,11 +89,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout }
   const [notifications, setNotifications] = useState<NotificationRecord[]>([]);
   const [auditLogs, setAuditLogs] = useState<SecurityAuditLogRecord[]>([]);
 
-  // MFA step-up unlock state
+  // MFA step-up unlock & TOTP authenticator state
   const [mfaUnlocked, setMfaUnlocked] = useState(Boolean(getAdminMfaToken()));
   const [mfaPromptOpen, setMfaPromptOpen] = useState(false);
+  const [mfaPromptIsTotp, setMfaPromptIsTotp] = useState(Boolean(user.totpEnabled));
+  const [mfaPromptMessage, setMfaPromptMessage] = useState<string | null>(null);
   const [mfaCode, setMfaCode] = useState('');
   const [sandboxMfaHint, setSandboxMfaHint] = useState<string | null>(null);
+
+  const [totpEnabled, setTotpEnabled] = useState(Boolean(user.totpEnabled));
+  const [totpModalOpen, setTotpModalOpen] = useState(false);
+  const [totpSecret, setTotpSecret] = useState<string | null>(null);
+  const [totpQrDataUrl, setTotpQrDataUrl] = useState<string | null>(null);
+  const [totpCode, setTotpCode] = useState('');
+  const [totpBusy, setTotpBusy] = useState(false);
+  const [totpCopied, setTotpCopied] = useState(false);
 
   // Create staff form
   const [staffName, setStaffName] = useState('');
@@ -121,10 +137,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout }
     void loadAll();
   }, [loadAll]);
 
-  const handleRequestStepUp = async () => {
+  const handleRequestStepUp = async (forceEmail = false) => {
     setError(null);
     try {
-      const res = await apiRequestAdminStepUpMfa();
+      const res = await apiRequestAdminStepUpMfa(forceEmail);
+      setMfaPromptIsTotp(Boolean(res.totpEnabled) && !forceEmail);
+      setMfaPromptMessage(res.message);
       setSandboxMfaHint(res.sandboxMfaCode ?? null);
       setMfaPromptOpen(true);
     } catch (err) {
@@ -152,6 +170,85 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout }
       void handleRequestStepUp();
     }
     setError(err instanceof ApiError ? err.message : 'Operation failed.');
+  };
+
+  const handleStartTotpEnrollment = async () => {
+    setError(null);
+    setTotpBusy(true);
+    setTotpCopied(false);
+    try {
+      const res = await apiSetupAdminTotp();
+      const qrDataUrl = await QRCode.toDataURL(res.otpauthUrl, {
+        width: 200,
+        margin: 1,
+        color: { dark: '#082D5B', light: '#FFFFFF' },
+      });
+      setTotpSecret(res.secret);
+      setTotpQrDataUrl(qrDataUrl);
+      setTotpCode('');
+      setTotpModalOpen(true);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Could not initialize authenticator setup.');
+    } finally {
+      setTotpBusy(false);
+    }
+  };
+
+  const handleOpenTotpModal = () => {
+    setError(null);
+    setTotpCopied(false);
+    if (totpEnabled) {
+      setTotpSecret(null);
+      setTotpQrDataUrl(null);
+      setTotpCode('');
+      setTotpModalOpen(true);
+    } else {
+      void handleStartTotpEnrollment();
+    }
+  };
+
+  const handleEnableTotp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setStatusMsg(null);
+    setTotpBusy(true);
+    try {
+      const res = await apiEnableAdminTotp(totpCode.trim());
+      setTotpEnabled(Boolean(res.user.totpEnabled));
+      setMfaUnlocked(Boolean(res.mfaToken));
+      setTotpModalOpen(false);
+      setTotpSecret(null);
+      setTotpQrDataUrl(null);
+      setTotpCode('');
+      setStatusMsg('Authenticator App 2FA is now active for Administrator sign-in and sensitive actions.');
+      void loadAll();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Authenticator verification failed.');
+    } finally {
+      setTotpBusy(false);
+    }
+  };
+
+  const handleDisableTotp = async () => {
+    setError(null);
+    setStatusMsg(null);
+    setTotpBusy(true);
+    try {
+      const res = await apiDisableAdminTotp();
+      setTotpEnabled(Boolean(res.user.totpEnabled));
+      setTotpModalOpen(false);
+      setTotpSecret(null);
+      setTotpQrDataUrl(null);
+      setStatusMsg('Authenticator App 2FA disabled. Email OTP MFA remains active.');
+      void loadAll();
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'MFA_STEPUP_REQUIRED') {
+        setTotpModalOpen(false);
+      }
+      handleSensitiveError(err);
+    } finally {
+      setTotpBusy(false);
+    }
   };
 
   const handleSavePricing = async (e: React.FormEvent) => {
@@ -274,8 +371,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout }
         <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
+            onClick={handleOpenTotpModal}
+            disabled={totpBusy}
+            className={`inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
+              totpEnabled
+                ? 'border-sky-400/50 bg-sky-500/20 text-sky-100 hover:bg-sky-500/30'
+                : 'border-white/25 bg-white/10 text-white hover:bg-white/20'
+            }`}
+          >
+            <Smartphone className="w-3.5 h-3.5" />
+            <span>{totpEnabled ? '2FA Active' : 'Authenticator 2FA'}</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => void handleRequestStepUp()}
-            className={`inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border text-xs font-semibold cursor-pointer whitespace-nowrap transition-colors ${
+            className={`inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
               mfaUnlocked
                 ? 'border-emerald-400/50 bg-emerald-500/20 text-emerald-200'
                 : 'border-[#F36C0B] bg-[#F36C0B] hover:bg-[#D95D04] text-white'
@@ -288,7 +399,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout }
           <button
             type="button"
             onClick={() => void loadAll()}
-            className="h-8 px-2.5 rounded-lg border border-white/20 text-slate-200 hover:bg-white/10 text-xs cursor-pointer"
+            className="h-8 px-2.5 rounded-lg border border-white/20 text-slate-200 hover:bg-white/10 text-xs cursor-pointer shrink-0"
             title="Refresh"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
@@ -297,7 +408,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout }
           <button
             type="button"
             onClick={onLogout}
-            className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-white/20 text-slate-200 hover:bg-white/10 text-xs font-medium cursor-pointer whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-white/20 text-slate-200 hover:bg-white/10 text-xs font-medium cursor-pointer whitespace-nowrap shrink-0"
           >
             <LogOut className="w-3.5 h-3.5" />
             <span>Sign Out</span>
@@ -309,28 +420,53 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout }
         <div className="px-4 py-3 bg-[#F36C0B]/10 dark:bg-[#F36C0B]/15 border-b border-[#F36C0B]/30 flex flex-wrap items-center justify-between gap-3 text-xs">
           <div className="space-y-0.5">
             <div className="font-semibold text-[#082D5B] dark:text-[#FDBA74]">
-              Confirm Administrator MFA for Sensitive Mutations
+              {mfaPromptIsTotp
+                ? 'Confirm 6-Digit Authenticator Code for Sensitive Mutations'
+                : 'Confirm Administrator MFA for Sensitive Mutations'}
             </div>
+            {mfaPromptMessage && (
+              <div className="text-[11px] text-[#475569] dark:text-slate-300">{mfaPromptMessage}</div>
+            )}
             {sandboxMfaHint && (
               <div className="font-mono text-[11px]">
                 Sandbox MFA Code: <strong>{sandboxMfaHint}</strong>
               </div>
             )}
           </div>
-          <form onSubmit={handleVerifyStepUp} className="flex items-center gap-2">
+          <form onSubmit={handleVerifyStepUp} className="flex flex-wrap items-center gap-2">
             <input
               type="text"
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              maxLength={6}
               required
               value={mfaCode}
               onChange={(e) => setMfaCode(e.target.value)}
-              placeholder="6-digit MFA code"
-              className="h-8 w-36 px-2.5 rounded-lg border border-[#E2E8F0] dark:border-[#1E2E47] bg-white dark:bg-[#111C2E] font-mono"
+              placeholder={mfaPromptIsTotp ? 'Authenticator 6-digit' : '6-digit MFA code'}
+              className="h-8 w-40 px-2.5 rounded-lg border border-[#E2E8F0] dark:border-[#1E2E47] bg-white dark:bg-[#111C2E] font-mono"
             />
             <button
               type="submit"
-              className="h-8 px-3 rounded-lg bg-[#082D5B] hover:bg-[#0756A5] text-white font-semibold cursor-pointer"
+              className="h-8 px-3 rounded-lg bg-[#082D5B] hover:bg-[#0756A5] text-white font-semibold cursor-pointer whitespace-nowrap"
             >
               Confirm MFA
+            </button>
+            {totpEnabled && mfaPromptIsTotp && (
+              <button
+                type="button"
+                onClick={() => void handleRequestStepUp(true)}
+                className="h-8 px-3 rounded-lg border border-[#082D5B]/30 dark:border-slate-600 text-[#082D5B] dark:text-slate-200 hover:bg-white/60 dark:hover:bg-white/10 font-semibold cursor-pointer whitespace-nowrap"
+              >
+                Send Email Code
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setMfaPromptOpen(false)}
+              className="h-8 px-2 rounded-lg text-slate-500 hover:text-slate-800 dark:hover:text-white cursor-pointer"
+              aria-label="Close MFA prompt"
+            >
+              <X className="w-4 h-4" />
             </button>
           </form>
         </div>
@@ -956,6 +1092,132 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout }
           )}
         </main>
       </div>
+
+      {totpModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl border border-[#E2E8F0] dark:border-[#1E2E47] bg-white dark:bg-[#111C2E] shadow-xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-[#E2E8F0] dark:border-[#1E2E47] flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2 font-display text-sm font-bold text-[#082D5B] dark:text-white">
+                <Smartphone className="w-4 h-4 text-[#F36C0B]" />
+                <span>Administrator Authenticator App (2FA)</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTotpModalOpen(false)}
+                aria-label="Close authenticator dialog"
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 text-xs">
+              {totpEnabled && !totpQrDataUrl ? (
+                <div className="space-y-4">
+                  <div className="p-3.5 rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-200 space-y-1">
+                    <div className="font-semibold">Authenticator 2FA is active</div>
+                    <p className="text-[11px] opacity-90">
+                      Sign-in and 5-minute sensitive action unlocks verify against your enrolled TOTP authenticator app, with Email OTP available as backup.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      disabled={totpBusy}
+                      onClick={() => void handleStartTotpEnrollment()}
+                      className="h-9 px-3.5 rounded-lg border border-[#E2E8F0] dark:border-[#1E2E47] font-semibold text-[#082D5B] dark:text-white hover:bg-[#F5F7FA] dark:hover:bg-[#17253B] cursor-pointer"
+                    >
+                      Rotate Authenticator Key
+                    </button>
+                    <button
+                      type="button"
+                      disabled={totpBusy}
+                      onClick={() => void handleDisableTotp()}
+                      className="h-9 px-3.5 rounded-lg border border-red-200 dark:border-red-900/70 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300 font-semibold hover:bg-red-100 dark:hover:bg-red-950/60 cursor-pointer"
+                    >
+                      {totpBusy ? 'Working...' : 'Disable Authenticator'}
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <form onSubmit={handleEnableTotp} className="space-y-4">
+                  <p className="text-[#475569] dark:text-slate-300 leading-relaxed">
+                    Scan this QR code in Google Authenticator, Authy, 1Password, or Apple Passwords, then enter the 6-digit code to activate hardware/app TOTP.
+                  </p>
+
+                  {totpQrDataUrl && (
+                    <div className="flex justify-center p-3 rounded-xl border border-[#E2E8F0] dark:border-[#1E2E47] bg-white">
+                      <img
+                        src={totpQrDataUrl}
+                        alt="CABINETORA Admin Authenticator QR Code"
+                        className="w-44 h-44"
+                      />
+                    </div>
+                  )}
+
+                  {totpSecret && (
+                    <div className="p-2.5 rounded-xl border border-[#E2E8F0] dark:border-[#1E2E47] bg-[#F5F7FA] dark:bg-[#0B1320] flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="text-[10px] uppercase tracking-wider font-semibold text-[#64748B]">
+                          Manual Setup Key
+                        </div>
+                        <div className="font-mono text-[11px] font-semibold text-[#082D5B] dark:text-white truncate">
+                          {totpSecret}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(totpSecret);
+                          setTotpCopied(true);
+                        }}
+                        className="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg border border-[#E2E8F0] dark:border-[#1E2E47] bg-white dark:bg-[#111C2E] font-semibold text-[11px] cursor-pointer shrink-0"
+                      >
+                        <Copy className="w-3 h-3" />
+                        <span>{totpCopied ? 'Copied' : 'Copy'}</span>
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="space-y-1.5">
+                    <label className="block text-[11px] font-semibold text-[#64748B] dark:text-slate-400">
+                      6-Digit Verification Code
+                    </label>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      autoComplete="one-time-code"
+                      maxLength={6}
+                      required
+                      value={totpCode}
+                      onChange={(e) => setTotpCode(e.target.value)}
+                      placeholder="123456"
+                      className="w-full h-10 px-3.5 rounded-xl border border-[#E2E8F0] dark:border-[#1E2E47] bg-white dark:bg-[#0B1320] font-mono text-sm tracking-widest"
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setTotpModalOpen(false)}
+                      className="h-9 px-3.5 rounded-lg border border-[#E2E8F0] dark:border-[#1E2E47] font-semibold cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={totpBusy}
+                      className="h-9 px-4 rounded-lg bg-[#082D5B] hover:bg-[#0756A5] text-white font-semibold border-b-2 border-[#F36C0B] cursor-pointer disabled:opacity-50"
+                    >
+                      {totpBusy ? 'Activating...' : 'Verify & Activate 2FA'}
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

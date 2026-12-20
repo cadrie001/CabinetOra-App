@@ -87,7 +87,7 @@ define(['./workbox-aeb6ecaf'], (function (workbox) { 'use strict';
     "revision": "88212b6625977966e8d7307d9c391aef"
   }, {
     "url": "index.html",
-    "revision": "46f5007e3ca485b5ba3b745210642b8e"
+    "revision": "40aa8b2bc9e437b6c067be0490346834"
   }, {
     "url": "icon.svg",
     "revision": "80c2bcb66be2cf0ca8fdd2ae5917484a"
@@ -197,6 +197,12 @@ define(['./workbox-aeb6ecaf'], (function (workbox) { 'use strict';
     "url": "assets/outfit-latin-500-normal-ClnHRwRh.woff",
     "revision": null
   }, {
+    "url": "assets/main-DR2qUBel.js",
+    "revision": null
+  }, {
+    "url": "assets/main-D0tT2VIp.css",
+    "revision": null
+  }, {
     "url": "assets/jetbrains-mono-vietnamese-500-normal-DNRqzVM1.woff",
     "revision": null
   }, {
@@ -251,16 +257,10 @@ define(['./workbox-aeb6ecaf'], (function (workbox) { 'use strict';
     "url": "assets/jetbrains-mono-cyrillic-400-normal-BEIGL1Tu.woff2",
     "revision": null
   }, {
-    "url": "assets/index.es-DrRisK6c.js",
+    "url": "assets/index.es-CfMpRVHr.js",
     "revision": null
   }, {
-    "url": "assets/index-CCtxSrDi.css",
-    "revision": null
-  }, {
-    "url": "assets/index-BII5Sc3e.js",
-    "revision": null
-  }, {
-    "url": "assets/html2canvas-D2g6gxjN.js",
+    "url": "assets/html2canvas-BZbdYIqu.js",
     "revision": null
   }, {
     "url": "assets/aistudio/pgbison_formica_lifeseal_worktops_7fa75ff0.json",
@@ -295,7 +295,7 @@ define(['./workbox-aeb6ecaf'], (function (workbox) { 'use strict';
   }], {});
   workbox.cleanupOutdatedCaches();
   workbox.registerRoute(new workbox.NavigationRoute(workbox.createHandlerBoundToURL("index.html"), {
-    denylist: [/^\/api\//]
+    denylist: [/^\/api\//, /^\/admin/, /^\/support/]
   }));
   workbox.registerRoute(/^\/api\//, new workbox.NetworkOnly(), 'GET');
 

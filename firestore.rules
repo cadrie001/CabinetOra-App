@@ -1,0 +1,540 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 4.1: Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Connectivity health-check doc for startup getDocFromServer()
+    match /test/connection {
+      allow get: if isSignedIn();
+    }
+
+    // ---- Global Security Primitives ----
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'tafadzwabamusi@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isOptionalString(data, field, maxLen) {
+      return !(field in data) || data[field] == null || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isOptionalMap(data, field) {
+      return !(field in data) || data[field] == null || data[field] is map;
+    }
+
+    // ---- Validation Blueprints (Anti-Update-Gap) ----
+    function isValidAdminEntry(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'grantedBy', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'grantedBy', 'createdAt']) &&
+        data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 && data.uid == userId &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 180 &&
+        data.grantedBy is string && data.grantedBy.size() >= 1 && data.grantedBy.size() <= 128 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'accountType', 'role', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'accountType', 'role', 'status', 'activeDeviceId', 'createdAt', 'updatedAt']) &&
+        data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 && data.uid == userId &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
+        data.accountType in ['individual', 'company'] &&
+        data.role in ['client', 'company_admin', 'employee', 'support_staff', 'admin'] &&
+        data.status in ['active', 'pending_verification', 'suspended', 'locked'] &&
+        isOptionalString(data, 'activeDeviceId', 140) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivateInfo(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'fullName', 'billingTimezone', 'subscriptionPlan', 'subscriptionStatus', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'uid',
+          'email',
+          'phone',
+          'fullName',
+          'billingTimezone',
+          'organisationName',
+          'companyDetails',
+          'companyEmail',
+          'companyPhone',
+          'companyLogoDataUrl',
+          'subscriptionPlan',
+          'subscriptionStatus',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 && data.uid == userId &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 180 &&
+        isOptionalString(data, 'phone', 40) &&
+        data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120 &&
+        data.billingTimezone is string && data.billingTimezone.size() >= 1 && data.billingTimezone.size() <= 80 &&
+        isOptionalString(data, 'organisationName', 160) &&
+        isOptionalString(data, 'companyDetails', 400) &&
+        isOptionalString(data, 'companyEmail', 180) &&
+        isOptionalString(data, 'companyPhone', 40) &&
+        isOptionalString(data, 'companyLogoDataUrl', 200000) &&
+        data.subscriptionPlan in ['free', 'monthly', 'annual', 'company'] &&
+        data.subscriptionStatus in ['free', 'active', 'grace_period', 'expired'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCabinetProject(data, userId, projectId) {
+      return data.keys().hasAll([
+        'id',
+        'ownerId',
+        'name',
+        'clientName',
+        'notes',
+        'activeRunId',
+        'runs',
+        'sheetSettings',
+        'costing',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+        data.keys().hasOnly([
+          'id',
+          'ownerId',
+          'name',
+          'clientName',
+          'clientPhone',
+          'clientEmail',
+          'projectLocation',
+          'preferredBoardColorId',
+          'notes',
+          'doorSizingStandard',
+          'activeRunId',
+          'runs',
+          'sheetSettings',
+          'costing',
+          'hardwareOverrides',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.id is string && data.id.size() >= 1 && data.id.size() <= 128 && data.id == projectId &&
+        data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId == userId &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 160 &&
+        data.clientName is string && data.clientName.size() <= 160 &&
+        isOptionalString(data, 'clientPhone', 40) &&
+        isOptionalString(data, 'clientEmail', 180) &&
+        isOptionalString(data, 'projectLocation', 200) &&
+        isOptionalString(data, 'preferredBoardColorId', 80) &&
+        data.notes is string && data.notes.size() <= 4000 &&
+        isOptionalString(data, 'doorSizingStandard', 40) &&
+        data.activeRunId is string && data.activeRunId.size() >= 1 && data.activeRunId.size() <= 128 &&
+        data.runs is list && data.runs.size() <= 50 && (data.runs.size() == 0 || data.runs[0] is map) &&
+        data.sheetSettings is map &&
+        data.costing is map &&
+        isOptionalMap(data, 'hardwareOverrides') &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidColorPaletteLibrary(data, userId, paletteId) {
+      return data.keys().hasAll(['id', 'ownerId', 'colors', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'ownerId', 'colors', 'createdAt', 'updatedAt']) &&
+        data.id is string && data.id.size() >= 1 && data.id.size() <= 128 && data.id == paletteId &&
+        data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId == userId &&
+        data.colors is list && data.colors.size() <= 300 && (data.colors.size() == 0 || data.colors[0] is map) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidRegisteredDevice(data, userId, deviceId) {
+      return data.keys().hasAll([
+        'id',
+        'ownerId',
+        'installationId',
+        'deviceName',
+        'platformLabel',
+        'hasHardwareKey',
+        'status',
+        'activatedAt',
+        'lastActiveAt'
+      ]) &&
+        data.keys().hasOnly([
+          'id',
+          'ownerId',
+          'installationId',
+          'deviceName',
+          'platformLabel',
+          'hasHardwareKey',
+          'status',
+          'activatedAt',
+          'lastActiveAt'
+        ]) &&
+        data.id is string && data.id.size() >= 1 && data.id.size() <= 128 && data.id == deviceId &&
+        data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId == userId &&
+        data.installationId is string && data.installationId.size() >= 1 && data.installationId.size() <= 140 &&
+        data.deviceName is string && data.deviceName.size() >= 1 && data.deviceName.size() <= 140 &&
+        data.platformLabel is string && data.platformLabel.size() >= 1 && data.platformLabel.size() <= 60 &&
+        data.hasHardwareKey is bool &&
+        data.status in ['active', 'replaced', 'revoked'] &&
+        data.activatedAt is timestamp &&
+        data.lastActiveAt is timestamp;
+    }
+
+    function isValidUserNotification(data, userId, notificationId) {
+      return data.keys().hasAll(['id', 'ownerId', 'category', 'subject', 'bodyPreview', 'read', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'ownerId', 'category', 'subject', 'bodyPreview', 'read', 'createdAt']) &&
+        data.id is string && data.id.size() >= 1 && data.id.size() <= 128 && data.id == notificationId &&
+        data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId == userId &&
+        data.category is string && data.category.size() >= 1 && data.category.size() <= 80 &&
+        data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 180 &&
+        data.bodyPreview is string && data.bodyPreview.size() <= 1000 &&
+        data.read is bool &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidSupportTicket(data, ticketId) {
+      return data.keys().hasAll([
+        'id',
+        'ticketNumber',
+        'ownerId',
+        'ownerEmail',
+        'ownerName',
+        'category',
+        'subject',
+        'status',
+        'escalationReason',
+        'errorContext',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+        data.keys().hasOnly([
+          'id',
+          'ticketNumber',
+          'ownerId',
+          'ownerEmail',
+          'ownerName',
+          'category',
+          'subject',
+          'status',
+          'escalationReason',
+          'errorContext',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.id is string && data.id.size() >= 1 && data.id.size() <= 128 && data.id == ticketId &&
+        data.ticketNumber is string && data.ticketNumber.size() >= 1 && data.ticketNumber.size() <= 40 &&
+        data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
+        data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 180 &&
+        data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 120 &&
+        data.category in ['general', 'billing', 'device', 'design', 'technical'] &&
+        data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 200 &&
+        data.status in ['open', 'assigned', 'in_progress', 'resolved', 'closed'] &&
+        data.escalationReason is string && data.escalationReason.size() <= 500 &&
+        data.errorContext is string && data.errorContext.size() <= 1000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSupportMessage(data, ticketId, messageId) {
+      return data.keys().hasAll(['id', 'ticketId', 'ownerId', 'senderRole', 'senderName', 'body', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'ticketId', 'ownerId', 'senderRole', 'senderName', 'body', 'createdAt']) &&
+        data.id is string && data.id.size() >= 1 && data.id.size() <= 128 && data.id == messageId &&
+        data.ticketId is string && data.ticketId.size() >= 1 && data.ticketId.size() <= 128 && data.ticketId == ticketId &&
+        data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
+        data.senderRole in ['customer', 'ai', 'agent', 'admin', 'system'] &&
+        data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 120 &&
+        data.body is string && data.body.size() >= 1 && data.body.size() <= 4000 &&
+        data.createdAt is timestamp;
+    }
+
+    // ---- Collection Rules ----
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow create: if isValidId(userId) && isAdmin() && isValidAdminEntry(incoming(), userId) && incoming().createdAt == request.time;
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin() && resource.data.uid is string;
+      allow create: if isValidId(userId) &&
+        isVerifiedUser() &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (isOwner(userId) && incoming().role == 'client' && incoming().status == 'active')
+        );
+      allow update: if isValidId(userId) &&
+        isVerifiedUser() &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            isOwner(userId) &&
+            incoming().role == existing().role &&
+            incoming().status == existing().status &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'accountType', 'activeDeviceId', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(userId) && isAdmin();
+
+      match /private/{infoId} {
+        allow get: if isValidId(userId) && infoId == 'info' && (isOwner(userId) || isAdmin());
+        allow create: if isValidId(userId) &&
+          infoId == 'info' &&
+          isVerifiedUser() &&
+          isValidUserPrivateInfo(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          existsAfter(/databases/$(database)/documents/users/$(userId)) &&
+          (
+            isAdmin() ||
+            (isOwner(userId) && incoming().subscriptionPlan == 'free' && incoming().subscriptionStatus == 'free')
+          );
+        allow update: if isValidId(userId) &&
+          infoId == 'info' &&
+          isVerifiedUser() &&
+          isValidUserPrivateInfo(incoming(), userId) &&
+          incoming().uid == existing().uid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/users/$(userId)) &&
+          (
+            isAdmin() ||
+            (
+              isOwner(userId) &&
+              incoming().subscriptionPlan == existing().subscriptionPlan &&
+              incoming().subscriptionStatus == existing().subscriptionStatus &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'email',
+                'phone',
+                'fullName',
+                'billingTimezone',
+                'organisationName',
+                'companyDetails',
+                'companyEmail',
+                'companyPhone',
+                'companyLogoDataUrl',
+                'updatedAt'
+              ])
+            )
+          );
+        allow delete: if isValidId(userId) && infoId == 'info' && isAdmin();
+      }
+
+      match /projects/{projectId} {
+        allow get: if isValidId(userId) && isValidId(projectId) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && isVerifiedUser() && (isOwner(userId) || isAdmin()) && resource.data.ownerId == userId;
+        allow create: if isValidId(userId) &&
+          isValidId(projectId) &&
+          isVerifiedUser() &&
+          isValidCabinetProject(incoming(), userId, projectId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          (isOwner(userId) || isAdmin()) &&
+          exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if isValidId(userId) &&
+          isValidId(projectId) &&
+          isVerifiedUser() &&
+          isValidCabinetProject(incoming(), userId, projectId) &&
+          incoming().id == existing().id &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (
+            isAdmin() ||
+            (
+              isOwner(userId) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'name',
+                'clientName',
+                'clientPhone',
+                'clientEmail',
+                'projectLocation',
+                'preferredBoardColorId',
+                'notes',
+                'doorSizingStandard',
+                'activeRunId',
+                'runs',
+                'sheetSettings',
+                'costing',
+                'hardwareOverrides',
+                'updatedAt'
+              ])
+            )
+          );
+        allow delete: if isValidId(userId) && isValidId(projectId) && (isOwner(userId) || isAdmin());
+      }
+
+      match /palettes/{paletteId} {
+        allow get: if isValidId(userId) && isValidId(paletteId) && (isOwner(userId) || isAdmin());
+        allow create: if isValidId(userId) &&
+          isValidId(paletteId) &&
+          isVerifiedUser() &&
+          isValidColorPaletteLibrary(incoming(), userId, paletteId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          (isOwner(userId) || isAdmin()) &&
+          exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if isValidId(userId) &&
+          isValidId(paletteId) &&
+          isVerifiedUser() &&
+          isValidColorPaletteLibrary(incoming(), userId, paletteId) &&
+          incoming().id == existing().id &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (
+            isAdmin() ||
+            (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['colors', 'updatedAt']))
+          );
+        allow delete: if isValidId(userId) && isValidId(paletteId) && (isOwner(userId) || isAdmin());
+      }
+
+      match /devices/{deviceId} {
+        allow get: if isValidId(userId) && isValidId(deviceId) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && isVerifiedUser() && (isOwner(userId) || isAdmin()) && resource.data.ownerId == userId;
+        allow create: if isValidId(userId) &&
+          isValidId(deviceId) &&
+          isVerifiedUser() &&
+          isValidRegisteredDevice(incoming(), userId, deviceId) &&
+          incoming().activatedAt == request.time &&
+          incoming().lastActiveAt == request.time &&
+          (
+            isAdmin() ||
+            (isOwner(userId) && incoming().status == 'active')
+          ) &&
+          exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if isValidId(userId) &&
+          isValidId(deviceId) &&
+          isVerifiedUser() &&
+          isValidRegisteredDevice(incoming(), userId, deviceId) &&
+          incoming().id == existing().id &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().installationId == existing().installationId &&
+          incoming().activatedAt == existing().activatedAt &&
+          incoming().lastActiveAt == request.time &&
+          (
+            isAdmin() ||
+            (
+              isOwner(userId) &&
+              existing().status != 'revoked' &&
+              incoming().status in ['active', 'replaced'] &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['deviceName', 'platformLabel', 'hasHardwareKey', 'status', 'lastActiveAt'])
+            )
+          );
+        allow delete: if isValidId(userId) && isValidId(deviceId) && isAdmin();
+      }
+
+      match /notifications/{notificationId} {
+        allow get: if isValidId(userId) && isValidId(notificationId) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && isVerifiedUser() && (isOwner(userId) || isAdmin()) && resource.data.ownerId == userId;
+        allow create: if isValidId(userId) &&
+          isValidId(notificationId) &&
+          isVerifiedUser() &&
+          isValidUserNotification(incoming(), userId, notificationId) &&
+          incoming().createdAt == request.time &&
+          (isAdmin() || (isOwner(userId) && incoming().read == false)) &&
+          exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if isValidId(userId) &&
+          isValidId(notificationId) &&
+          isVerifiedUser() &&
+          isValidUserNotification(incoming(), userId, notificationId) &&
+          incoming().id == existing().id &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          (
+            isAdmin() ||
+            (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['read']))
+          );
+        allow delete: if isValidId(userId) && isValidId(notificationId) && (isOwner(userId) || isAdmin());
+      }
+    }
+
+    match /supportTickets/{ticketId} {
+      allow get: if isValidId(ticketId) && isVerifiedUser() && (isAdmin() || existing().ownerId == request.auth.uid);
+      allow list: if isVerifiedUser() && (isAdmin() || resource.data.ownerId == request.auth.uid);
+      allow create: if isValidId(ticketId) &&
+        isVerifiedUser() &&
+        isValidSupportTicket(incoming(), ticketId) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().status == 'open' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(ticketId) &&
+        isVerifiedUser() &&
+        isValidSupportTicket(incoming(), ticketId) &&
+        incoming().id == existing().id &&
+        incoming().ticketNumber == existing().ticketNumber &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            existing().ownerId == request.auth.uid &&
+            existing().status != 'closed' &&
+            incoming().status == existing().status &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['subject', 'escalationReason', 'errorContext', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(ticketId) && isAdmin();
+
+      match /messages/{messageId} {
+        allow get: if isValidId(ticketId) && isValidId(messageId) && isVerifiedUser() && (
+          isAdmin() ||
+          get(/databases/$(database)/documents/supportTickets/$(ticketId)).data.ownerId == request.auth.uid
+        );
+        allow list: if isValidId(ticketId) && isVerifiedUser() && (
+          isAdmin() ||
+          get(/databases/$(database)/documents/supportTickets/$(ticketId)).data.ownerId == request.auth.uid
+        ) && resource.data.ticketId == ticketId;
+        allow create: if isValidId(ticketId) &&
+          isValidId(messageId) &&
+          isVerifiedUser() &&
+          isValidSupportMessage(incoming(), ticketId, messageId) &&
+          incoming().createdAt == request.time &&
+          exists(/databases/$(database)/documents/supportTickets/$(ticketId)) &&
+          (
+            isAdmin() ||
+            (
+              get(/databases/$(database)/documents/supportTickets/$(ticketId)).data.ownerId == request.auth.uid &&
+              get(/databases/$(database)/documents/supportTickets/$(ticketId)).data.status != 'closed' &&
+              incoming().ownerId == request.auth.uid &&
+              incoming().senderRole == 'customer'
+            )
+          );
+        allow delete: if isValidId(ticketId) && isValidId(messageId) && isAdmin();
+      }
+    }
+  }
+}
