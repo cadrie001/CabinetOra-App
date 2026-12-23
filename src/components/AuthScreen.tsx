@@ -506,7 +506,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated, lockedP
     'w-full h-11 rounded-xl border border-[#E2E8F0] dark:border-[#1E2E47] bg-[#F5F7FA] dark:bg-[#0B1320] text-sm text-[#172B45] dark:text-slate-100 placeholder:text-[#64748B]/70 focus:outline-none focus:border-[#0756A5] focus:ring-2 focus:ring-[#0756A5]/20 transition-colors';
 
   return (
-    <div className="min-h-screen w-full bg-[#F5F7FA] dark:bg-[#0B1320] text-[#172B45] dark:text-slate-100 flex flex-col justify-center items-center px-4 py-6 sm:px-6 lg:px-8">
+    <div className="min-h-dvh w-full bg-[#F5F7FA] dark:bg-[#0B1320] text-[#172B45] dark:text-slate-100 flex flex-col justify-center items-center px-4 py-6 sm:px-6 lg:px-8 safe-top safe-bottom safe-x">
       <div className="w-full max-w-[460px] rounded-2xl border border-[#E2E8F0] dark:border-[#1E2E47] bg-white dark:bg-[#111C2E] shadow-xl overflow-hidden">
         {/* Brand Identity Header — Strictly CABINETORA Logo, Motto & Exact Statement */}
         <div className="relative bg-white dark:bg-[#111C2E] px-6 pt-7 pb-5 border-b border-[#E2E8F0] dark:border-[#1E2E47] text-center">

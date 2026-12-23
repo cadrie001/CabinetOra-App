@@ -112,10 +112,19 @@ async function request<T>(
 
   const targetUrl = resolveApiUrl(path);
 
-  const res = await fetch(targetUrl, {
-    ...options,
-    headers,
-  });
+  let res: Response;
+  try {
+    res = await fetch(targetUrl, {
+      ...options,
+      headers,
+    });
+  } catch {
+    const missingNativeBase = Capacitor.isNativePlatform() && !API_BASE_URL;
+    const message = missingNativeBase
+      ? 'Server URL is not configured for this mobile build (set VITE_API_BASE_URL and run npm run cap:sync).'
+      : 'Unable to reach CABINETORA servers. Check your internet connection and try again.';
+    throw new ApiError(message, 0, 'NETWORK_ERROR');
+  }
 
   const payload = await res.json().catch(() => ({}));
   if (!res.ok) {

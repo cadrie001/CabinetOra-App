@@ -87,7 +87,7 @@ define(['./workbox-aeb6ecaf'], (function (workbox) { 'use strict';
     "revision": "88212b6625977966e8d7307d9c391aef"
   }, {
     "url": "index.html",
-    "revision": "40aa8b2bc9e437b6c067be0490346834"
+    "revision": "630c5b8e3e12b01bf6ca2e693b29f859"
   }, {
     "url": "icon.svg",
     "revision": "80c2bcb66be2cf0ca8fdd2ae5917484a"
@@ -102,6 +102,15 @@ define(['./workbox-aeb6ecaf'], (function (workbox) { 'use strict';
     "revision": "6df134efa04f182a5fe9d14515b0f41d"
   }, {
     "url": "assets/workbox-window.prod.es5-Bd17z0YL.js",
+    "revision": null
+  }, {
+    "url": "assets/web-ClbgKEYl.js",
+    "revision": null
+  }, {
+    "url": "assets/web-Bh3iNdDe.js",
+    "revision": null
+  }, {
+    "url": "assets/web-BEfAMWGZ.js",
     "revision": null
   }, {
     "url": "assets/purify.es-BQJV6A36.js",
@@ -197,10 +206,10 @@ define(['./workbox-aeb6ecaf'], (function (workbox) { 'use strict';
     "url": "assets/outfit-latin-500-normal-ClnHRwRh.woff",
     "revision": null
   }, {
-    "url": "assets/main-DR2qUBel.js",
+    "url": "assets/main-DV19m8Mx.css",
     "revision": null
   }, {
-    "url": "assets/main-D0tT2VIp.css",
+    "url": "assets/main-B9_omNZl.js",
     "revision": null
   }, {
     "url": "assets/jetbrains-mono-vietnamese-500-normal-DNRqzVM1.woff",
@@ -257,10 +266,10 @@ define(['./workbox-aeb6ecaf'], (function (workbox) { 'use strict';
     "url": "assets/jetbrains-mono-cyrillic-400-normal-BEIGL1Tu.woff2",
     "revision": null
   }, {
-    "url": "assets/index.es-CfMpRVHr.js",
+    "url": "assets/index.es-BWU79Ut1.js",
     "revision": null
   }, {
-    "url": "assets/html2canvas-BZbdYIqu.js",
+    "url": "assets/html2canvas-CK_3VCEn.js",
     "revision": null
   }, {
     "url": "assets/aistudio/pgbison_formica_lifeseal_worktops_7fa75ff0.json",

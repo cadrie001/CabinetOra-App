@@ -66,5 +66,13 @@
 	</array>
 	<key>UIViewControllerBasedStatusBarAppearance</key>
 	<true/>
+	<key>NSCameraUsageDescription</key>
+	<string>CABINETORA uses the camera to capture site photos, measurements, and company logo images.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>CABINETORA accesses your photo library so you can upload company logos and project reference images.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>CABINETORA saves exported cabinet drawings, cutting lists, and manufacturing reports to your photo library.</string>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 </dict>
 </plist>

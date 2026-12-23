@@ -248,7 +248,7 @@ export const SupportChatWidget: React.FC<SupportChatWidgetProps> = ({
         <button
           type="button"
           onClick={() => setOpen(true)}
-          className="fixed bottom-16 right-4 md:bottom-6 md:right-6 z-40 h-12 px-4 rounded-2xl bg-[#082D5B] hover:bg-[#0756A5] text-white shadow-xl border border-[#0756A5] flex items-center gap-2 text-xs font-semibold transition-colors cursor-pointer no-print"
+          className="fixed bottom-[calc(4rem+env(safe-area-inset-bottom))] right-4 md:bottom-6 md:right-6 z-40 h-12 px-4 rounded-2xl bg-[#082D5B] hover:bg-[#0756A5] text-white shadow-xl border border-[#0756A5] flex items-center gap-2 text-xs font-semibold transition-colors cursor-pointer no-print"
         >
           <LifeBuoy className="w-4 h-4 text-[#F36C0B]" />
           <span>CABINETORA Support</span>
@@ -256,7 +256,7 @@ export const SupportChatWidget: React.FC<SupportChatWidgetProps> = ({
       )}
 
       {open && (
-        <div className="fixed bottom-16 right-4 md:bottom-6 md:right-6 z-50 w-[min(400px,calc(100vw-2rem))] h-[520px] rounded-2xl border border-[#E2E8F0] dark:border-[#1E2E47] bg-white dark:bg-[#111C2E] shadow-2xl flex flex-col overflow-hidden no-print">
+        <div className="fixed bottom-[calc(4rem+env(safe-area-inset-bottom))] right-4 md:bottom-6 md:right-6 z-50 w-[min(400px,calc(100vw-2rem))] h-[min(520px,calc(100dvh-6rem-env(safe-area-inset-top)-env(safe-area-inset-bottom)))] rounded-2xl border border-[#E2E8F0] dark:border-[#1E2E47] bg-white dark:bg-[#111C2E] shadow-2xl flex flex-col overflow-hidden no-print">
           <div className="px-4 py-3 bg-[#082D5B] text-white flex items-center justify-between gap-2 border-b-2 border-[#F36C0B] shrink-0">
             <div className="min-w-0">
               <div className="text-xs font-bold truncate">CABINETORA Support Desk</div>

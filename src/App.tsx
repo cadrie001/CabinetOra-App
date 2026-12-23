@@ -96,6 +96,11 @@ import {
   RoomRun,
 } from './types';
 import { formatDim } from './utils/units';
+import {
+  initNativeShell,
+  registerNativeBackButton,
+  syncNativeStatusBar,
+} from './services/nativeBridge';
 
 const CABINET_CATALOG: { type: CabinetType; label: string; desc: string }[] = [
   { type: 'wardrobe', label: 'Wardrobe', desc: 'Built-in / freestanding · 3–5 hinges/door' },
@@ -163,13 +168,77 @@ export default function App() {
   // Fallback workspace project if opening Settings from Menu before creating Project #1
   const fallbackProject = useMemo(() => createInitialProject(), []);
 
-  // Apply dark mode class to <html>
+  // Apply dark mode class to <html> and keep native status bar matched
   useEffect(() => {
     const root = document.documentElement;
     if (theme === 'dark') root.classList.add('dark');
     else root.classList.remove('dark');
     saveThemePreference(theme);
+    void syncNativeStatusBar(theme);
   }, [theme]);
+
+  // Initialize Capacitor native shell (splash screen, status bar, keyboard) once mounted
+  useEffect(() => {
+    void initNativeShell(theme);
+  }, []);
+
+  // Android hardware back button navigation (modal -> sheet -> presentation -> tab -> menu -> minimize)
+  useEffect(() => {
+    return registerNativeBackButton(() => {
+      if (showAddUnitMenu) {
+        setShowAddUnitMenu(false);
+        return true;
+      }
+      if (showColorModal) {
+        setShowColorModal(false);
+        return true;
+      }
+      if (showNewProjectModal) {
+        setShowNewProjectModal(false);
+        return true;
+      }
+      if (showProjectModal) {
+        setShowProjectModal(false);
+        return true;
+      }
+      if (showSubscriptionModal) {
+        setShowSubscriptionModal(false);
+        return true;
+      }
+      if (supportOpen) {
+        setSupportOpen(false);
+        return true;
+      }
+      if (mobileInspectorOpen) {
+        setMobileInspectorOpen(false);
+        return true;
+      }
+      if (presentationMode) {
+        setPresentationMode(false);
+        return true;
+      }
+      if (screen === 'designer' && tab !== 'design') {
+        setTab('design');
+        return true;
+      }
+      if (screen === 'designer') {
+        setScreen('menu');
+        return true;
+      }
+      return false;
+    });
+  }, [
+    showAddUnitMenu,
+    showColorModal,
+    showNewProjectModal,
+    showProjectModal,
+    showSubscriptionModal,
+    supportOpen,
+    mobileInspectorOpen,
+    presentationMode,
+    screen,
+    tab,
+  ]);
 
   useEffect(() => {
     saveUnitPreference(unit);
@@ -761,7 +830,7 @@ export default function App() {
 
   if (!authReady) {
     return (
-      <div className="min-h-screen bg-[#F5F7FA] dark:bg-[#0B1320] flex flex-col items-center justify-center p-6">
+      <div className="min-h-dvh safe-top safe-bottom bg-[#F5F7FA] dark:bg-[#0B1320] flex flex-col items-center justify-center p-6">
         <BrandLogo variant="full" showTagline={false} />
         <p className="mt-4 text-xs font-medium text-[#64748B] dark:text-slate-400">
           Connecting to Firebase workspace...
@@ -779,7 +848,7 @@ export default function App() {
     const portalLabel = authUser.role === 'admin' ? 'Admin Web Console' : 'Support Web Desk';
     const isNative = Capacitor.isNativePlatform();
     return (
-      <div className="min-h-screen bg-[#F5F7FA] dark:bg-[#0B1320] text-[#172B45] dark:text-slate-100 flex items-center justify-center p-6">
+      <div className="min-h-dvh safe-top safe-bottom bg-[#F5F7FA] dark:bg-[#0B1320] text-[#172B45] dark:text-slate-100 flex items-center justify-center p-6">
         <div className="max-w-md w-full rounded-2xl border border-[#E2E8F0] dark:border-[#1E2E47] bg-white dark:bg-[#111C2E] p-6 text-center space-y-4">
           <div className="flex justify-center">
             <BrandLogo variant="compact" />
@@ -899,7 +968,8 @@ export default function App() {
   }
 
   return (
-    <div className="h-screen w-screen flex flex-col overflow-hidden bg-[#F5F7FA] dark:bg-[#0B1320] text-[#172B45] dark:text-slate-100">
+    <div className="h-dvh w-screen flex flex-col overflow-hidden bg-[#F5F7FA] dark:bg-[#0B1320] text-[#172B45] dark:text-slate-100 safe-x">
+      <div className="shrink-0 bg-[#082D5B] safe-top no-print" />
       <OfflineBanner />
       {saveBanner && (
         <div className="px-4 py-1.5 bg-[#F36C0B]/10 border-b border-[#F36C0B]/30 text-xs text-[#082D5B] dark:text-orange-200 flex items-center justify-between gap-2 no-print">
@@ -1258,7 +1328,7 @@ export default function App() {
                   className="lg:hidden fixed inset-0 bg-black/25 z-20"
                   onClick={() => setMobileInspectorOpen(false)}
                 />
-                <div className="lg:hidden fixed inset-x-0 bottom-14 md:bottom-0 z-30 h-[68vh] max-h-[68vh] flex flex-col rounded-t-3xl bg-white dark:bg-[#111C2E] border-t border-[#E2E8F0] dark:border-[#1E2E47] shadow-2xl overflow-hidden">
+                <div className="lg:hidden fixed inset-x-0 bottom-[calc(3.5rem+env(safe-area-inset-bottom))] md:bottom-0 z-30 h-[68dvh] max-h-[68dvh] flex flex-col rounded-t-3xl bg-white dark:bg-[#111C2E] border-t border-[#E2E8F0] dark:border-[#1E2E47] shadow-2xl overflow-hidden">
                   <button
                     type="button"
                     onClick={() => setMobileInspectorOpen(false)}
@@ -1394,7 +1464,7 @@ export default function App() {
       </main>
 
       {/* Mobile Fixed Bottom Navigation Bar */}
-      <footer className="md:hidden h-14 shrink-0 border-t border-[#E2E8F0] dark:border-[#1E2E47] bg-white dark:bg-[#111C2E] grid grid-cols-5 items-center z-40 no-print">
+      <footer className="md:hidden min-h-14 pb-[env(safe-area-inset-bottom)] shrink-0 border-t border-[#E2E8F0] dark:border-[#1E2E47] bg-white dark:bg-[#111C2E] grid grid-cols-5 items-center z-40 no-print">
         {(
           [
             ['design', 'Design', Box],

@@ -78,7 +78,8 @@ export const MainMenu: React.FC<MainMenuProps> = ({
   const freeRemaining = Math.max(0, sub.freeProjectLimit - projects.length);
 
   return (
-    <div className="min-h-screen w-screen bg-[#F5F7FA] dark:bg-[#0B1320] text-[#172B45] dark:text-slate-100 flex flex-col">
+    <div className="min-h-dvh w-screen bg-[#F5F7FA] dark:bg-[#0B1320] text-[#172B45] dark:text-slate-100 flex flex-col safe-x safe-bottom">
+      <div className="shrink-0 bg-[#082D5B] safe-top" />
       {/* Top Bar */}
       <header className="h-16 px-4 sm:px-8 border-b border-[#E2E8F0] dark:border-[#1E2E47] bg-white dark:bg-[#111C2E] flex items-center justify-between gap-4">
         <div className="flex items-center gap-3 min-w-0">
