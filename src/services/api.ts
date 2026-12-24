@@ -98,8 +98,14 @@ async function request<T>(
   if (!headers.has('Content-Type') && options.body) {
     headers.set('Content-Type', 'application/json');
   }
+  const cloudShellPreview = !Capacitor.isNativePlatform() &&
+    window.location.hostname.endsWith('.cloudshell.dev');
+
   if (memoryToken) {
-    headers.set('Authorization', `Bearer ${memoryToken}`);
+    headers.set(
+      cloudShellPreview ? 'X-CabinetOra-Session' : 'Authorization',
+      `Bearer ${memoryToken}`
+    );
   }
   if (memoryMfaToken && !headers.has('X-Mfa-Token')) {
     headers.set('X-Mfa-Token', memoryMfaToken);
@@ -115,6 +121,7 @@ async function request<T>(
   const res = await fetch(targetUrl, {
     ...options,
     headers,
+    ...(cloudShellPreview ? { redirect: 'error' as const } : {}),
   });
 
   const payload = await res.json().catch(() => ({}));
@@ -218,6 +225,20 @@ export async function apiRegisterDevice(params: {
   const data = await request<{ token: string; user: AuthUser }>('/api/devices/register', {
     method: 'POST',
     body: JSON.stringify({ ...params, ...dev }),
+  });
+  setAuthToken(data.token);
+  return data;
+}
+
+export async function apiGoogleLogin(params: {
+  idToken: string;
+  loginRole: 'client' | 'support_staff';
+  existingPassword?: string;
+  acceptedTerms: boolean;
+}): Promise<{token: string; user: AuthUser}> {
+  const dev = await getDeviceIdentityPayload();
+  const data = await request<{token: string; user: AuthUser}>('/api/auth/google', {
+    method: 'POST', body: JSON.stringify({...params, ...dev}),
   });
   setAuthToken(data.token);
   return data;

@@ -14,6 +14,8 @@ interface NewProjectModalProps {
   initialTemplate?: MenuTemplateId;
   defaultProjectNumber: number;
   onCreate: (project: Project) => void;
+  creating?: boolean;
+  errorMessage?: string | null;
   onClose: () => void;
 }
 
@@ -24,7 +26,10 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({
   defaultProjectNumber,
   onCreate,
   onClose,
+  creating = false,
+  errorMessage = null,
 }) => {
+  const [projectId] = useState(() => `proj-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
   const [name, setName] = useState(`Project ${defaultProjectNumber}`);
   const [clientName, setClientName] = useState('');
   const [clientPhone, setClientPhone] = useState('');
@@ -53,9 +58,10 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (creating) return;
     const run = createTemplateRun(template, preferredColorId);
     const nextProject: Project = {
-      id: `proj-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      id: projectId,
       name: name.trim() || `Project ${defaultProjectNumber}`,
       clientName: clientName.trim(),
       clientPhone: clientPhone.trim(),
@@ -89,7 +95,7 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={onClose} disabled={creating}
             className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl text-slate-300 hover:bg-white/10 hover:text-white cursor-pointer"
           >
             <X className="w-5 h-5" />
@@ -254,19 +260,24 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({
             />
           </div>
 
+          {errorMessage && (
+            <div role="alert" className="rounded-xl border border-red-300 bg-red-50 text-red-800 p-3 text-xs">
+              {errorMessage}
+            </div>
+          )}
           <div className="flex items-center justify-end gap-2 pt-2 border-t border-zinc-200 dark:border-zinc-800">
             <button
               type="button"
-              onClick={onClose}
+              onClick={onClose} disabled={creating}
               className="h-10 px-4 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-medium cursor-pointer"
             >
               Cancel
             </button>
             <button
-              type="submit"
+              type="submit" disabled={creating}
               className="h-10 px-5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold cursor-pointer"
             >
-              Create &amp; Open Designer
+              {creating ? 'Saving project...' : 'Create & Open Designer'}
             </button>
           </div>
         </form>

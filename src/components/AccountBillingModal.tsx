@@ -10,13 +10,6 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
-import { auth } from '../firebase';
-import {
-  fsGetDevices,
-  fsGetNotifications,
-  fsMarkNotificationRead,
-  isFirebaseSessionActive,
-} from '../services/firebaseBackend';
 import {
   ApiError,
   apiCalculateCompanyPricing,
@@ -25,7 +18,6 @@ import {
   apiGetCompanyDashboard,
   apiGetDeviceStatus,
   apiGetNotifications,
-  apiGetPricing,
   apiInviteCompanyEmployee,
   apiMarkNotificationRead,
   apiRevokeCompanyMember,
@@ -96,18 +88,6 @@ export const AccountBillingModal: React.FC<AccountBillingModalProps> = ({
 
   const refreshData = useCallback(async () => {
     try {
-      if (isFirebaseSessionActive() && auth.currentUser) {
-        const [pricingRes, fbDevices, fbNotifs] = await Promise.all([
-          apiGetPricing().catch(() => null),
-          fsGetDevices(auth.currentUser.uid),
-          fsGetNotifications(auth.currentUser.uid),
-        ]);
-        if (pricingRes?.pricing) setPricing(pricingRes.pricing);
-        setDevices(fbDevices);
-        setNotifications(fbNotifs);
-        return;
-      }
-
       const [bill, dev, ntf] = await Promise.all([
         apiGetBillingSummary(),
         apiGetDeviceStatus(),
@@ -140,10 +120,6 @@ export const AccountBillingModal: React.FC<AccountBillingModalProps> = ({
 
   useEffect(() => {
     const seats = selectedPkg === 'pkg_5' ? 5 : selectedPkg === 'pkg_10' ? 10 : customSeats;
-    const hasNativeApiBase = Boolean((import.meta.env.VITE_API_BASE_URL ?? '').trim());
-    if (isFirebaseSessionActive() && !hasNativeApiBase) {
-      return;
-    }
     void apiCalculateCompanyPricing(selectedPkg, seats, billingCycle)
       .then((res) => setPkgBreakdown(res.breakdown))
       .catch(() => {});
@@ -767,10 +743,7 @@ export const AccountBillingModal: React.FC<AccountBillingModalProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    const markPromise =
-                      isFirebaseSessionActive() && auth.currentUser
-                        ? fsMarkNotificationRead(auth.currentUser.uid)
-                        : apiMarkNotificationRead();
+                    const markPromise = apiMarkNotificationRead();
                     void markPromise.then(() =>
                       setNotifications((prev) => prev.map((n) => ({ ...n, read: true }))),
                     );

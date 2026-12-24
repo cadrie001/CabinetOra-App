@@ -171,7 +171,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated, lockedP
     resetMessages();
     setLoading(true);
     try {
-      const user = await firebaseGoogleLogin();
+      if (loginRole === 'admin') throw new Error('Administrator sign-in requires a password and Authenticator code.');
+      const user = await firebaseGoogleLogin({loginRole,existingPassword:password,acceptedTerms});
+      persistRememberPreference(user.email);
+      setPassword('');
       onAuthenticated(user);
     } catch (err) {
       setError(
@@ -637,7 +640,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated, lockedP
           {/* Standard Sign-In / Registration View */}
           {step === 'auth' && !(loginRole === 'admin' && needsAdminBootstrap) && (
             <>
-              {loginRole === 'client' && (
+              {loginRole !== 'admin' && !Capacitor.isNativePlatform() && (
                 <div className="space-y-3">
                   <button
                     type="button"
@@ -663,7 +666,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated, lockedP
                         d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"
                       />
                     </svg>
-                    <span>Continue with Google (Firebase Cloud)</span>
+                    <span>Continue with Google</span>
                   </button>
 
                   <div className="relative flex items-center py-0.5">
@@ -674,6 +677,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated, lockedP
                     <div className="flex-grow border-t border-[#E2E8F0] dark:border-[#1E2E47]" />
                   </div>
 
+                </div>
+              )}
+              {loginRole === 'client' && (
                   <div className="grid grid-cols-2 p-1 rounded-xl bg-[#F5F7FA] dark:bg-[#0B1320] border border-[#E2E8F0] dark:border-[#1E2E47]">
                     <button
                       type="button"
@@ -704,7 +710,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated, lockedP
                       Create Account
                     </button>
                   </div>
-                </div>
               )}
 
               <form

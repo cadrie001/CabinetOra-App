@@ -1,5 +1,6 @@
 import { applicationDefault, getApps, initializeApp } from 'firebase-admin/app';
 import { getFirestore } from 'firebase-admin/firestore';
+import { getAuth } from 'firebase-admin/auth';
 
 const PROJECT_ID = 'cabinetora-4849c';
 const DATABASE_ID = 'ai-studio-builtindesigner-2aeb8043-fe2b-40fb-9c42-730f179841e5';
@@ -14,6 +15,7 @@ const adminApp = existingApp ?? initializeApp(
   'cabinetora-server',
 );
 
+export const adminAuth = getAuth(adminApp);
 export const adminDb = getFirestore(adminApp, DATABASE_ID);
 
 export const FIREBASE_PROJECT_ID = PROJECT_ID;

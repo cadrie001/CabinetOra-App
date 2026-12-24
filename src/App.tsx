@@ -42,19 +42,6 @@ import {
 } from './data/pgBisonColors';
 import { buildCuttingReportForProjects } from './engine/cuttingList';
 import { getCabinetTotalFootprint } from './engine/geometry';
-import { onAuthStateChanged } from 'firebase/auth';
-import { auth } from './firebase';
-import {
-  firebaseLogout,
-  fsDeleteProject,
-  fsGetPalettes,
-  fsListProjects,
-  fsSavePalettes,
-  fsSaveProject,
-  fsUpdateCompanyProfile,
-  isFirebaseSessionActive,
-  syncFirebaseUserRecord,
-} from './services/firebaseBackend';
 import {
   ApiError,
   apiDeleteProject,
@@ -151,6 +138,8 @@ export default function App() {
   const [subscriptionReason, setSubscriptionReason] = useState<string | null>(null);
   const [pendingSaveProject, setPendingSaveProject] = useState<Project | null>(null);
   const [saveBanner, setSaveBanner] = useState<string | null>(null);
+  const [creatingProject, setCreatingProject] = useState(false);
+  const creatingProjectRef = useRef(false);
   const [cutFilterRunId, setCutFilterRunId] = useState<string>('all');
   const [extraProjectIds, setExtraProjectIds] = useState<string[]>([]);
   const [supportOpen, setSupportOpen] = useState(false);
@@ -180,23 +169,6 @@ export default function App() {
     loadAllProjects().catch(() => {});
   }, []);
 
-  // Auth Readiness Gate: restore persistent Firebase Auth session on startup
-  const [authReady, setAuthReady] = useState(false);
-  useEffect(() => {
-    const unsub = onAuthStateChanged(auth, async (fbUser) => {
-      if (fbUser && fbUser.emailVerified) {
-        try {
-          const user = await syncFirebaseUserRecord(fbUser);
-          await handleAuthenticated(user);
-        } catch (err) {
-          console.error('Firebase session restore failed:', err);
-        }
-      }
-      setAuthReady(true);
-    });
-    return unsub;
-  }, []);
-
   const activeProject = useMemo(() => {
     return (
       projects.find((p) => p.id === activeProjectIdState) ??
@@ -218,17 +190,14 @@ export default function App() {
   }, [activeRun.cabinets, selectedCabinetId]);
 
   const syncProjectToCloudImmediate = useCallback(
-    async (proj: Project): Promise<boolean> => {
+    async (proj: Project, onPaymentRequired?: () => void): Promise<boolean> => {
       saveProject(proj);
       if (!authUser) return true;
       try {
-        if (isFirebaseSessionActive() && auth.currentUser) {
-          const updatedUser = await fsSaveProject(auth.currentUser.uid, proj);
-          setAuthUser(updatedUser);
-          setSaveBanner(null);
-          return true;
-        }
         const res = await apiSaveProject(proj);
+        if (!res.user || !res.project) {
+          throw new Error('The project API returned an incomplete response.');
+        }
         setAuthUser(res.user);
         setSaveBanner(null);
         return true;
@@ -237,10 +206,11 @@ export default function App() {
           setPendingSaveProject(proj);
           setSubscriptionReason(err.message);
           setShowSubscriptionModal(true);
+          onPaymentRequired?.();
           return false;
         }
         if (err instanceof ApiError) {
-          setSaveBanner(err.message);
+          setSaveBanner(`HTTP ${err.status}: ${err.message}`);
         } else if (err instanceof Error) {
           setSaveBanner(err.message);
         }
@@ -269,10 +239,9 @@ export default function App() {
       return;
     }
     try {
-      const useFb = isFirebaseSessionActive() && auth.currentUser;
       const [cloudProjects, cloudPalettes] = await Promise.all([
-        useFb && auth.currentUser ? fsListProjects(auth.currentUser.uid) : apiListProjects(),
-        useFb && auth.currentUser ? fsGetPalettes(auth.currentUser.uid) : apiGetPalettes(),
+        apiListProjects(),
+        apiGetPalettes(),
       ]);
       if (cloudPalettes && cloudPalettes.length > 0) {
         setColors(cloudPalettes);
@@ -296,11 +265,7 @@ export default function App() {
 
   const handleLogout = () => {
     if (cloudSaveTimerRef.current) clearTimeout(cloudSaveTimerRef.current);
-    if (isFirebaseSessionActive()) {
-      void firebaseLogout();
-    } else {
-      void apiLogout();
-    }
+    void apiLogout();
     setAuthToken(null);
     setAuthUser(null);
     setScreen('auth');
@@ -309,13 +274,8 @@ export default function App() {
 
   const handleSaveCompany = async (patch: Partial<CompanyProfile>) => {
     if (!authUser) return;
-    if (isFirebaseSessionActive() && auth.currentUser) {
-      const updatedUser = await fsUpdateCompanyProfile(auth.currentUser.uid, patch);
-      setAuthUser(updatedUser);
-    } else {
-      const res = await apiUpdateCompany(patch);
-      setAuthUser(res.user);
-    }
+    const res = await apiUpdateCompany(patch);
+    setAuthUser(res.user);
     // Sync active project costing business name if present
     if (patch.organisationName && projects.length > 0) {
       mutateActiveProject(
@@ -329,24 +289,33 @@ export default function App() {
   };
 
   const handleCreateNewProject = async (rawProj: Project) => {
+    if (creatingProjectRef.current) return;
+    creatingProjectRef.current = true;
+    setCreatingProject(true);
+    setSaveBanner(null);
     const proj: Project = { ...rawProj, doorSizingStandard: 'edge1_side2' };
-    const savedOk = await syncProjectToCloudImmediate(proj);
-    if (!savedOk) {
-      // Blocked by 1-free-project gate -> SubscriptionModal is now open with pendingSaveProject
+    try {
+      const savedOk = await syncProjectToCloudImmediate(
+        proj, () => setShowNewProjectModal(false),
+      );
+      if (!savedOk) return;
+      setProjects((l) => [proj, ...l.filter((x) => x.id !== proj.id)]);
+      setActiveProjectIdState(proj.id);
+      setActiveProjectId(proj.id);
+      setUndoStack([]);
+      setRedoStack([]);
+      setCutFilterRunId('all');
+      setExtraProjectIds([]);
+      setSelectedCabinetId(proj.runs[0]?.cabinets[0]?.id ?? null);
       setShowNewProjectModal(false);
-      return;
+      setTab('design');
+      setScreen('designer');
+    } catch (error) {
+      setSaveBanner(error instanceof Error ? error.message : 'Project creation failed.');
+    } finally {
+      creatingProjectRef.current = false;
+      setCreatingProject(false);
     }
-    setProjects((l) => [proj, ...l.filter((x) => x.id !== proj.id)]);
-    setActiveProjectIdState(proj.id);
-    setActiveProjectId(proj.id);
-    setUndoStack([]);
-    setRedoStack([]);
-    setCutFilterRunId('all');
-    setExtraProjectIds([]);
-    setSelectedCabinetId(proj.runs[0]?.cabinets[0]?.id ?? null);
-    setShowNewProjectModal(false);
-    setTab('design');
-    setScreen('designer');
   };
 
   const mutateActiveProject = useCallback(
@@ -534,11 +503,7 @@ export default function App() {
     setColors(next);
     saveColorLibrary(next);
     if (authUser) {
-      if (isFirebaseSessionActive() && auth.currentUser) {
-        void fsSavePalettes(auth.currentUser.uid, next).catch(() => {});
-      } else {
-        void apiSavePalettes(next).catch(() => {});
-      }
+      void apiSavePalettes(next).catch(() => {});
     }
   };
 
@@ -731,15 +696,9 @@ export default function App() {
     deleteProjectById(id);
     setExtraProjectIds((prev) => prev.filter((eid) => eid !== id));
     if (authUser) {
-      if (isFirebaseSessionActive() && auth.currentUser) {
-        void fsDeleteProject(auth.currentUser.uid, id)
-          .then((user) => setAuthUser(user))
-          .catch(() => {});
-      } else {
-        void apiDeleteProject(id)
-          .then((res) => setAuthUser(res.user))
-          .catch(() => {});
-      }
+      void apiDeleteProject(id)
+        .then((res) => setAuthUser(res.user))
+        .catch(() => {});
     }
     setProjects((list) => {
       const next = list.filter((p) => p.id !== id);
@@ -758,17 +717,6 @@ export default function App() {
       return next;
     });
   };
-
-  if (!authReady) {
-    return (
-      <div className="min-h-screen bg-[#F5F7FA] dark:bg-[#0B1320] flex flex-col items-center justify-center p-6">
-        <BrandLogo variant="full" showTagline={false} />
-        <p className="mt-4 text-xs font-medium text-[#64748B] dark:text-slate-400">
-          Connecting to Firebase workspace...
-        </p>
-      </div>
-    );
-  }
 
   if (!authUser || screen === 'auth') {
     return <AuthScreen lockedPortal="client" onAuthenticated={handleAuthenticated} />;
@@ -829,6 +777,7 @@ export default function App() {
           onDeleteProject={handleDeleteProjectAction}
           onStartNewProject={(tpl) => {
             setNewProjectTemplate(tpl ?? 'kitchen_base_wall');
+            setSaveBanner(null);
             setShowNewProjectModal(true);
           }}
           onOpenSettings={() => {
@@ -852,6 +801,8 @@ export default function App() {
             initialTemplate={newProjectTemplate}
             defaultProjectNumber={projects.length + 1}
             onCreate={handleCreateNewProject}
+            creating={creatingProject}
+            errorMessage={saveBanner}
             onClose={() => setShowNewProjectModal(false)}
           />
         )}
@@ -1488,6 +1439,7 @@ export default function App() {
           }}
           onOpenNewProjectModal={() => {
             setNewProjectTemplate('kitchen_base_wall');
+            setSaveBanner(null);
             setShowNewProjectModal(true);
           }}
           onClose={() => setShowProjectModal(false)}
@@ -1501,6 +1453,8 @@ export default function App() {
           initialTemplate={newProjectTemplate}
           defaultProjectNumber={projects.length + 1}
           onCreate={handleCreateNewProject}
+            creating={creatingProject}
+            errorMessage={saveBanner}
           onClose={() => setShowNewProjectModal(false)}
         />
       )}

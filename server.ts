@@ -61,6 +61,7 @@ import {
   setStoredUserStatus, adjustStoredCompanySeats, updateStoredCompanyProfile, readStoredPalette, writeStoredPalette,
   listStoredProjects, saveStoredProject, deleteStoredProject, simulateStoredExpiry,
 } from './server/remainingRepository.ts';
+import { GoogleLoginError, verifyGoogleIdentity, resolveGoogleAccount } from './server/googleAuthRepository.ts';
 import { runAiFirstResponder } from './server/aiSupport.ts';
 import { isEmailTransportConfigured, sendTransactionalEmail } from './server/email.ts';
 import { buildOtpAuthUri, generateTotpSecret, verifyTotpCode } from './server/totp.ts';
@@ -281,9 +282,18 @@ async function checkAndDispatchStoredExpiryNotifications(user: StoredUser): Prom
   });
 }
 
+// Cloud Shell preview authentication compatibility.
+function readCabinetOraAuthorization(req: Request): string | undefined {
+  if (process.env.ENABLE_CLOUD_SHELL_PREVIEW_AUTH === 'true') {
+    const previewAuthorization = req.get('X-CabinetOra-Session');
+    if (previewAuthorization) return previewAuthorization;
+  }
+  return req.headers.authorization;
+}
+
 function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
   void (async () => {
-    const auth = req.headers.authorization;
+    const auth = readCabinetOraAuthorization(req);
     if (!auth || !auth.startsWith('Bearer ')) {
       res.status(401).json({ error: 'Authentication required' });
       return;
@@ -1371,6 +1381,65 @@ async function startServer() {
     }
   });
 
+  // Google OAuth is only proof of identity; all sessions and device enforcement stay on the backend.
+  app.post('/api/auth/google', async (req, res) => {
+    try {
+      if (!checkRateLimit(`google-ip|${req.ip}`, 30, 15 * 60_000)) {
+        res.status(429).json({error:'Too many Google sign-in attempts.'}); return;
+      }
+      if (req.body?.loginRole !== 'client' && req.body?.loginRole !== 'support_staff') {
+        res.status(403).json({error:'Administrator sign-in requires password and MFA.'}); return;
+      }
+      const dev = extractDeviceFromReq(req);
+      if (!dev.installationId) { res.status(400).json({error:'Device installation identifier is required.'}); return; }
+      const identity = await verifyGoogleIdentity(typeof req.body?.idToken === 'string' ? req.body.idToken : '');
+      const rateKey = `google|${identity.email}|${req.ip}`;
+      if (!checkRateLimit(rateKey, 10, 15 * 60_000)) {
+        res.status(429).json({error:'Too many Google sign-in attempts.'}); return;
+      }
+      const {user,role} = await resolveGoogleAccount({identity,portal:req.body.loginRole,
+        existingPassword:typeof req.body?.existingPassword === 'string' ? req.body.existingPassword : '',
+        acceptedTerms:req.body?.acceptedTerms === true});
+      const now = new Date().toISOString();
+      const device: StoredDevice = {
+        id:`dev_${crypto.randomUUID()}`,userId:user.id,installationId:dev.installationId,deviceName:dev.deviceName,
+        platformLabel:dev.platform,hasHardwareKey:Boolean(dev.publicKeyJwk),hasPasskey:false,
+        publicKeyJwk:dev.publicKeyJwk,status:'active',activatedAt:now,lastActiveAt:now
+      };
+      const sessionId = `sess_${crypto.randomUUID()}`;
+      const token = signSessionToken(sessionId,user.id,role);
+      const session: StoredSession = {id:sessionId,userId:user.id,role,deviceId:device.id,
+        installationId:device.installationId,tokenHash:hashOpaqueToken(token),active:true,createdAt:now,lastSeenAt:now,
+        expiresAt:new Date(Date.now()+30*86400000).toISOString()};
+      const registration = await registerStoredDevice({uid:user.id,role,device,session,
+        googleIdentityKey:crypto.createHash('sha256').update(identity.uid).digest('hex')});
+      if (registration.status === 'device_mismatch') {
+        res.status(403).json({code:'DEVICE_MISMATCH',error:'This Google account already has an authorized device. Use email password recovery and device transfer, or contact support.'}); return;
+      }
+      await clearStoredLoginFailures(user.id);
+      clearRateLimit(rateKey);
+      const refreshed = await getStoredUser(user.id);
+      if (!refreshed) throw new Error('Google account unavailable after login.');
+      await createStoredSecurityAuditLog({actorUserId:user.id,actorEmail:user.email,actorRole:role,
+        eventType:'GOOGLE_LOGIN_SUCCESS',severity:'info',summary:'Verified Google sign-in through CabinetOra server',details:'Single-device session enforcement applied.'});
+      res.json({token,user:await buildStoredPublicUser(refreshed)});
+    } catch (error) {
+      if (error instanceof GoogleLoginError) {
+        if (error.failedUser) {
+          const failed=error.failedUser;
+          try {
+            await recordStoredLoginFailure({uid:failed.id,now:new Date().toISOString(),maxAttempts:6,lockDurationMs:30*60000,
+              audit:{actorUserId:failed.id,actorEmail:failed.email,actorRole:failed.role,eventType:'GOOGLE_LINK_PASSWORD_FAILED',severity:'warning',
+                summary:'Incorrect existing password submitted for Google linking',details:'Google identity was not linked.'}});
+          } catch { /* deny even if audit storage fails */ }
+        }
+        res.status(error.status).json({code:error.code,error:error.message}); return;
+      }
+      console.error('Google login repository failure:', error instanceof Error ? error.message : 'unknown error');
+      res.status(503).json({error:'Google sign-in is temporarily unavailable.'});
+    }
+  });
+
   // Unified Login with Role Toggle Check, Admin MFA, 1-Device + 1-Session Enforcement
   app.post('/api/auth/login', async (req, res) => {
     try {
@@ -2120,7 +2189,7 @@ async function startServer() {
     void (async () => {
       let user: StoredUser | null = null;
 
-      const auth = req.headers.authorization;
+      const auth = readCabinetOraAuthorization(req);
       if (auth?.startsWith('Bearer ')) {
         const token = auth.slice(7).trim();
         const decoded = verifySessionToken(token);

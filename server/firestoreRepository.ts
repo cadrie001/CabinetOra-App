@@ -1098,6 +1098,7 @@ export async function registerStoredDevice(params: {
   role: UserRole;
   device: StoredDevice;
   session: StoredSession;
+  googleIdentityKey?: string;
 }): Promise<{ status: 'registered' | 'existing_device' | 'device_mismatch'; device: StoredDevice }> {
   return runFirestoreTransaction(async (transaction) => {
     const userRef = firestoreRefs.user(params.uid);
@@ -1138,6 +1139,10 @@ export async function registerStoredDevice(params: {
     }
     if ((roleSnapshot.exists ? roleSnapshot.get('role') : user.role) !== params.role) {
       throw new Error('DEVICE_REGISTRATION_ROLE_CHANGED');
+    }
+    if (params.googleIdentityKey && (params.role === 'admin' || user.mfaEnabled || user.totpEnabled ||
+        userSnapshot.get('googleIdentityKey') !== params.googleIdentityKey)) {
+      throw new Error('GOOGLE_ACCOUNT_SECURITY_CHANGED');
     }
     if (user.companyId) {
       const memberships = await transaction.get(firestoreRefs.companyMembers(user.companyId).where('userId','==',params.uid).limit(2));
