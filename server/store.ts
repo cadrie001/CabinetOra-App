@@ -24,10 +24,25 @@ import type {
 export const DATA_DIR = path.resolve(process.cwd(), '.data');
 export const STORE_PATH = path.join(DATA_DIR, 'store.json');
 
-export const SESSION_SECRET =
-  process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
-export const PAYMENT_WEBHOOK_SECRET =
-  process.env.PAYMENT_WEBHOOK_SECRET || crypto.randomBytes(32).toString('hex');
+function resolveServerSecret(name: string): string {
+  const configured = process.env[name]?.trim();
+
+  if (configured) {
+    if (process.env.NODE_ENV === 'production' && configured.length < 32) {
+      throw new Error(`${name} must contain at least 32 characters in production.`);
+    }
+    return configured;
+  }
+
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error(`${name} must be explicitly configured in production.`);
+  }
+
+  return crypto.randomBytes(32).toString('hex');
+}
+
+export const SESSION_SECRET = resolveServerSecret('SESSION_SECRET');
+export const PAYMENT_WEBHOOK_SECRET = resolveServerSecret('PAYMENT_WEBHOOK_SECRET');
 
 export const TOKEN_TTL_MS = 1000 * 60 * 60 * 24 * 30;
 export const MAX_LOGO_CHARS = 1_500_000;
@@ -370,10 +385,10 @@ export function signWebhookPayload(rawPayload: string): string {
 }
 
 export function verifyWebhookSignature(rawPayload: string, signature: string): boolean {
-  if (!signature) return false;
+  if (!/^[a-fA-F0-9]{64}$/.test(signature)) return false;
   const expected = signWebhookPayload(rawPayload);
-  const sigBuf = Buffer.from(signature);
-  const expBuf = Buffer.from(expected);
+  const sigBuf = Buffer.from(signature, 'hex');
+  const expBuf = Buffer.from(expected, 'hex');
   if (sigBuf.length !== expBuf.length) return false;
   return crypto.timingSafeEqual(sigBuf, expBuf);
 }

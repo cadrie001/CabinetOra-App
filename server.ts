@@ -5,50 +5,94 @@ import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import type {
   BillingCycle,
+  DeviceChangeRecord,
   CompanyPackageType,
   SupportCategory,
   SupportTicketStatus,
   UserRole,
 } from './src/types.ts';
+import {
+  acceptStoredCompanyInvitation,
+  getStoredCompanyInvitation,
+  createFirestoreNotification,
+  setStoredTotpPendingSecret,
+  enableStoredTotp,
+  disableStoredTotp,
+  runFirestoreTransaction,
+  nextSequenceNumberInTransaction,
+  createStoredLoginSession,
+  createStoredBootstrapAdmin,
+  createStoredSecurityAuditLog,
+  clearStoredLoginFailures,
+  recordStoredLoginFailure,
+  storeLoginMfaCode,
+  consumeStoredLoginMfaCode,
+  getStoredDeviceTransferQuota,
+  buildStoredPublicUser,
+  registerStoredDevice,
+  createStoredPasswordResetToken,
+  completeStoredPasswordReset,
+  createStoredUserWithCompany,
+  firestoreRefs,
+  getActiveStoredDevice,
+  getStoredSession,
+  getStoredUser,
+  getStoredUserByEmail,
+  getStoredUserRole,
+  splitStoredUser,
+  rotateStoredVerificationCode,
+  verifyStoredUserEmail,
+  revokeStoredSessionWithAudit,
+} from './server/firestoreRepository.ts';
+import {
+  SupportRepositoryError,
+  listStoredNotifications,
+  markStoredNotificationsRead,
+  listStoredCustomerTickets,
+  appendToStoredOpenTicket,
+  createOrReuseStoredSupportTicket,
+  listStoredAgentWorkspace,
+  mutateStoredSupportTicket,
+} from './server/supportRepository.ts';
+import {
+  BackendMigrationError, initializeStoredBackend, getStoredPricing, storedDeviceStatus, transferStoredDevice,
+  storedCompanyDashboard, inviteStoredEmployee, buildStoredCompanySummary, changeStoredCompanyMember,
+  storedAdminOverview, listStoredAuditLogs, updateStoredPricing, createStoredStaff, resetStoredDevice,
+  setStoredUserStatus, adjustStoredCompanySeats, updateStoredCompanyProfile, readStoredPalette, writeStoredPalette,
+  listStoredProjects, saveStoredProject, deleteStoredProject, simulateStoredExpiry,
+} from './server/remainingRepository.ts';
 import { runAiFirstResponder } from './server/aiSupport.ts';
 import { isEmailTransportConfigured, sendTransactionalEmail } from './server/email.ts';
 import { buildOtpAuthUri, generateTotpSecret, verifyTotpCode } from './server/totp.ts';
 import {
   SESSION_SECRET,
   MAX_LOGO_CHARS,
-  appendAuditLog,
-  buildCompanySummary,
-  buildPublicUser,
   calculateCompanyPricingBreakdown,
-  dispatchNotification,
-  ensureStore,
   evaluateSubscriptionState,
-  generateInvoiceNumber,
   generateNumericCode,
-  generateTicketNumber,
-  getDeviceTransferQuotaForUser,
   getMonthKeyInTimezone,
-  getUserEffectiveRole,
   hashOpaqueToken,
   hashPassword,
   sanitizeDevice,
   sanitizeSupportCategory,
-  saveStore,
-  seedInitialAdminIfConfigured,
   signSessionToken,
   signWebhookPayload,
-  syncCompanySeatsAndLicences,
   verifyPassword,
   verifySessionToken,
   verifyWebhookSignature,
   type StoreSchema,
   type StoredCompany,
+  type StoredCompanyMember,
+  type StoredCompanyLicence,
   type StoredDevice,
+  type StoredSession,
   type StoredUser,
 } from './server/store.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const IS_NON_PROD = process.env.NODE_ENV !== 'production';
+const IS_PAYMENT_SANDBOX_ENABLED =
+  IS_NON_PROD && process.env.ENABLE_PAYMENT_SANDBOX === 'true';
 const APP_URL =
   process.env.APP_URL && process.env.APP_URL.startsWith('http') && !process.env.APP_URL.includes('MY_APP_URL')
     ? process.env.APP_URL.replace(/\/+$/, '')
@@ -73,18 +117,15 @@ function resolvePublicAppUrl(req: Request): string {
   return APP_URL;
 }
 
-async function deliverAuthEmail(
-  store: StoreSchema,
-  params: {
-    userId: string;
-    recipientEmail: string;
-    category: string;
-    subject: string;
-    bodyPreview: string;
-    channels?: ('email' | 'in_app')[];
-  },
-) {
-  dispatchNotification(store, params);
+async function deliverStoredAuthEmail(params: {
+  userId: string;
+  recipientEmail: string;
+  category: string;
+  subject: string;
+  bodyPreview: string;
+  channels?: ('email' | 'in_app')[];
+}) {
+  await createFirestoreNotification(params);
   try {
     return await sendTransactionalEmail({
       to: params.recipientEmail,
@@ -186,240 +227,251 @@ function extractDeviceFromReq(req: Request): {
   return { installationId, deviceName, platform, publicKeyJwk };
 }
 
-function createSingleActiveSession(
-  store: StoreSchema,
-  user: StoredUser,
-  role: UserRole,
-  device: StoredDevice | null,
-  reasonForPreviousRevoke = 'replaced_by_new_login',
-): { token: string; sessionId: string } {
-  const now = new Date().toISOString();
-  for (const s of store.sessions) {
-    if (s.userId === user.id && s.active) {
-      s.active = false;
-      s.revokedReason = reasonForPreviousRevoke;
+async function checkAndDispatchStoredExpiryNotifications(user: StoredUser): Promise<void> {
+  const userSnapshot = await firestoreRefs.user(user.id).get();
+  if (!userSnapshot.exists) return;
+  const storedUser = userSnapshot.data() as StoredUser;
+  const companySnapshot = storedUser.companyId
+    ? await firestoreRefs.company(storedUser.companyId).get()
+    : null;
+  const company = companySnapshot?.exists ? companySnapshot.data() : undefined;
+  const subscription = (company?.subscription ?? storedUser.subscription) as StoredUser["subscription"];
+  if (subscription.plan === "free" || !subscription.expiresAt) return;
+  const pricingSnapshot = await firestoreRefs.pricingConfig().get();
+  const pricing = pricingSnapshot.data() as StoreSchema["pricingConfig"] | undefined;
+  const graceDays = pricing?.gracePeriodDays ?? 0;
+  const state = evaluateSubscriptionState(subscription, graceDays, 0);
+  const reminderDays = Math.max(1, ...(pricing?.notificationTiming?.expiryReminderDaysBefore?.length ? pricing.notificationTiming.expiryReminderDaysBefore : [7]));
+  const expiryMs = new Date(subscription.expiresAt).getTime();
+  const now = Date.now();
+  let marker: string | null = null;
+  let category = "";
+  let subject = "";
+  let bodyPreview = "";
+  if (state.status === "active" && expiryMs - now <= reminderDays * 86400000 && subscription.lastExpiryNoticeFor !== `soon:${subscription.expiresAt}`) {
+    marker = `soon:${subscription.expiresAt}`;
+    category = "subscription_reminder";
+    subject = "Your CABINETORA subscription renews soon";
+    bodyPreview = `Your ${subscription.plan} subscription expires on ${new Date(subscription.expiresAt).toLocaleDateString()}. Renew early to avoid interruption.`;
+  } else if (state.status === "grace_period" && subscription.lastExpiryNoticeFor !== `grace:${subscription.expiresAt}`) {
+    marker = `grace:${subscription.expiresAt}`;
+    category = "subscription_grace";
+    subject = "Subscription expired — Grace period active (Projects preserved)";
+    bodyPreview = `Your subscription expired and is in a ${graceDays}-day grace period. All saved projects remain intact.`;
+  } else if (state.status === "expired" && subscription.lastExpiryNoticeFor !== `expired:${subscription.expiresAt}`) {
+    marker = `expired:${subscription.expiresAt}`;
+    category = "subscription_expired";
+    subject = "Subscription expired — Paid features paused (Projects preserved)";
+    bodyPreview = "Your subscription has expired. All saved cupboard designs remain safely preserved, and you can renew anytime.";
+  }
+  if (!marker) return;
+  const target = companySnapshot?.exists && company?.subscription
+    ? firestoreRefs.company(storedUser.companyId!)
+    : firestoreRefs.user(user.id);
+  await runFirestoreTransaction(async (transaction) => {
+    const latest = await transaction.get(target);
+    if (!latest.exists) return;
+    const latestSubscription = latest.get("subscription") as StoredUser["subscription"];
+    if (latestSubscription?.lastExpiryNoticeFor === marker) return;
+    transaction.update(target, { "subscription.lastExpiryNoticeFor": marker });
+    for (const channel of ["email", "in_app"] as const) {
+      const reference = firestoreRefs.userNotifications(user.id).doc();
+      transaction.create(reference, { id: reference.id, userId: user.id, recipientEmail: user.email, channel, category, subject, bodyPreview, read: channel === "email", createdAt: new Date().toISOString() });
     }
-  }
-  const sessionId = `sess_${crypto.randomUUID()}`;
-  const token = signSessionToken(sessionId, user.id, role);
-  store.sessions.push({
-    id: sessionId,
-    userId: user.id,
-    role,
-    deviceId: device?.id ?? null,
-    installationId: device?.installationId ?? null,
-    tokenHash: hashOpaqueToken(token),
-    active: true,
-    createdAt: now,
-    lastSeenAt: now,
-    expiresAt: new Date(Date.now() + 30 * 86_400_000).toISOString(),
   });
-  return { token, sessionId };
-}
-
-function checkAndDispatchExpiryNotifications(store: StoreSchema, user: StoredUser): boolean {
-  const company = user.companyId
-    ? store.companies.find((c) => c.id === user.companyId)
-    : undefined;
-  const subSource = company ? company.subscription : user.subscription;
-  if (subSource.plan === 'free' || !subSource.expiresAt) return false;
-
-  const state = evaluateSubscriptionState(
-    subSource,
-    store.pricingConfig.gracePeriodDays,
-    0,
-  );
-  const reminderDays = Math.max(
-    1,
-    ...(store.pricingConfig.notificationTiming?.expiryReminderDaysBefore?.length
-      ? store.pricingConfig.notificationTiming.expiryReminderDaysBefore
-      : [7]),
-  );
-  const reminderWindowMs = reminderDays * 86_400_000;
-  const expMs = new Date(subSource.expiresAt).getTime();
-  const nowMs = Date.now();
-  let changed = false;
-
-  if (
-    state.status === 'active' &&
-    expMs - nowMs <= reminderWindowMs &&
-    subSource.lastExpiryNoticeFor !== `soon:${subSource.expiresAt}`
-  ) {
-    subSource.lastExpiryNoticeFor = `soon:${subSource.expiresAt}`;
-    dispatchNotification(store, {
-      userId: user.id,
-      recipientEmail: user.email,
-      category: 'subscription_reminder',
-      subject: 'Your CABINETORA subscription renews soon',
-      bodyPreview: `Your ${subSource.plan} subscription expires on ${new Date(subSource.expiresAt).toLocaleDateString()}. Renew early to avoid interruption.`,
-    });
-    changed = true;
-  } else if (
-    state.status === 'grace_period' &&
-    subSource.lastExpiryNoticeFor !== `grace:${subSource.expiresAt}`
-  ) {
-    subSource.lastExpiryNoticeFor = `grace:${subSource.expiresAt}`;
-    dispatchNotification(store, {
-      userId: user.id,
-      recipientEmail: user.email,
-      category: 'subscription_grace',
-      subject: 'Subscription expired — Grace period active (Projects preserved)',
-      bodyPreview: `Your subscription expired and is in a ${store.pricingConfig.gracePeriodDays}-day grace period ending ${state.graceEndsAt ? new Date(state.graceEndsAt).toLocaleDateString() : 'soon'}. All saved projects remain intact.`,
-    });
-    changed = true;
-  } else if (
-    state.status === 'expired' &&
-    subSource.lastExpiryNoticeFor !== `expired:${subSource.expiresAt}`
-  ) {
-    subSource.lastExpiryNoticeFor = `expired:${subSource.expiresAt}`;
-    dispatchNotification(store, {
-      userId: user.id,
-      recipientEmail: user.email,
-      category: 'subscription_expired',
-      subject: 'Subscription expired — Paid features paused (Projects preserved)',
-      bodyPreview: `Your subscription has expired. All saved cupboard designs remain safely preserved, and you can renew anytime to resume creating new projects and exports.`,
-    });
-    changed = true;
-  }
-  return changed;
-}
-
-function getEffectiveSubscriptionForUser(store: StoreSchema, user: StoredUser) {
-  const company = user.companyId
-    ? store.companies.find((c) => c.id === user.companyId)
-    : undefined;
-  const source = company ? company.subscription : user.subscription;
-  const count = store.projects.filter((p) => p.userId === user.id).length;
-  return evaluateSubscriptionState(source, store.pricingConfig.gracePeriodDays, count);
 }
 
 function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
-  const auth = req.headers.authorization;
-  if (!auth || !auth.startsWith('Bearer ')) {
-    res.status(401).json({ error: 'Authentication required' });
-    return;
-  }
-  const token = auth.slice(7).trim();
-  const decoded = verifySessionToken(token);
-  if (!decoded) {
-    res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
-    return;
-  }
+  void (async () => {
+    const auth = req.headers.authorization;
+    if (!auth || !auth.startsWith('Bearer ')) {
+      res.status(401).json({ error: 'Authentication required' });
+      return;
+    }
 
-  const store = ensureStore();
-  const session = store.sessions.find((s) => s.id === decoded.sid);
-  if (!session || !session.active || session.tokenHash !== hashOpaqueToken(token)) {
-    res.status(401).json({ error: 'Session has been revoked or replaced. Please sign in again.' });
-    return;
-  }
+    const token = auth.slice(7).trim();
+    const decoded = verifySessionToken(token);
+    if (!decoded) {
+      res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
+      return;
+    }
 
-  const user = store.users.find((u) => u.id === decoded.uid);
-  if (!user) {
-    res.status(401).json({ error: 'Account not found.' });
-    return;
-  }
-  if (!user.emailVerified) {
-    res.status(403).json({ error: 'Email verification required before accessing the platform.' });
-    return;
-  }
-  if (user.status !== 'active') {
-    res.status(403).json({ error: `Account is ${user.status}. Please contact support.` });
-    return;
-  }
-
-  const effectiveRole = getUserEffectiveRole(store, user);
-  const incomingDevice = extractDeviceFromReq(req);
-
-  // Enforce strict 1-device-1-session binding on the backend for all active device-bound accounts
-  const activeDevice = store.registeredDevices.find(
-    (d) => d.userId === user.id && d.status === 'active',
-  );
-  if (session.installationId) {
-    if (!activeDevice || activeDevice.installationId !== session.installationId) {
-      session.active = false;
-      session.revokedReason = 'device_no_longer_active';
-      appendAuditLog(store, {
-        actorUserId: user.id,
-        actorEmail: user.email,
-        actorRole: effectiveRole,
-        eventType: 'SESSION_REVOKED_DEVICE_MISMATCH',
-        severity: 'warning',
-        summary: 'Session revoked because registered device changed or was revoked',
-        details: `Session device ${session.installationId} no longer matches active device.`,
-      });
-      dispatchNotification(store, {
-        userId: user.id,
-        recipientEmail: user.email,
-        category: 'security_alert',
-        subject: 'Security Alert: Session revoked after device change',
-        bodyPreview: `An older session was automatically revoked on ${new Date().toUTCString()} because your active registered device changed.`,
-      });
-      saveStore(store);
+    const session = await getStoredSession(decoded.sid);
+    if (
+      !session ||
+      session.id !== decoded.sid ||
+      session.userId !== decoded.uid ||
+      !session.active ||
+      session.tokenHash !== hashOpaqueToken(token)
+    ) {
       res.status(401).json({
-        code: 'SESSION_REVOKED',
-        error: 'Your session was revoked because this account was transferred or revoked.',
+        error: 'Session has been revoked or replaced. Please sign in again.',
       });
       return;
     }
+
+    const user = await getStoredUser(decoded.uid);
+    if (!user) {
+      res.status(401).json({ error: 'Account not found.' });
+      return;
+    }
+    if (!user.emailVerified) {
+      res.status(403).json({
+        error: 'Email verification required before accessing the platform.',
+      });
+      return;
+    }
+    if (user.status !== 'active') {
+      res.status(403).json({
+        error: `Account is ${user.status}. Please contact support.`,
+      });
+      return;
+    }
+
+    const effectiveRole = await getStoredUserRole(user.id, user.role);
+    const incomingDevice = extractDeviceFromReq(req);
+    const activeDevice = await getActiveStoredDevice(user.id);
 
     if (
-      incomingDevice.installationId &&
-      incomingDevice.installationId !== activeDevice.installationId
+      activeDevice &&
+      (activeDevice.userId !== user.id || activeDevice.status !== 'active')
     ) {
-      session.active = false;
-      session.revokedReason = 'spoofed_or_mismatched_device_header';
-      appendAuditLog(store, {
-        actorUserId: user.id,
-        actorEmail: user.email,
-        actorRole: effectiveRole,
-        eventType: 'SUSPICIOUS_SESSION_DEVICE_MISMATCH',
-        severity: 'critical',
-        summary: 'Session token presented from a different installation identifier',
-        details: `Token bound to ${activeDevice.installationId} presented from ${incomingDevice.installationId}.`,
-      });
-      dispatchNotification(store, {
-        userId: user.id,
-        recipientEmail: user.email,
-        category: 'security_alert',
-        subject: 'Security Alert: Suspicious session access blocked',
-        bodyPreview: `A session token presented from an unregistered device (${incomingDevice.deviceName}) was blocked and revoked on ${new Date().toUTCString()}.`,
-      });
-      saveStore(store);
-      res.status(401).json({
-        code: 'DEVICE_MISMATCH',
-        error:
-          'This account is already registered to another device. Please complete the device-change verification process or contact support.',
-      });
-      return;
+      throw new Error('Invalid active device record returned by Firestore.');
     }
-  }
 
-  req.userId = user.id;
-  req.sessionId = session.id;
-  req.userRole = effectiveRole;
-  req.deviceId = activeDevice?.id ?? undefined;
-  next();
+    if (session.installationId) {
+      if (
+        !activeDevice ||
+        activeDevice.installationId !== session.installationId
+      ) {
+        const revoked = await revokeStoredSessionWithAudit(
+          session.id,
+          'device_no_longer_active',
+          {
+            actorUserId: user.id,
+            actorEmail: user.email,
+            actorRole: effectiveRole,
+            eventType: 'SESSION_REVOKED_DEVICE_MISMATCH',
+            severity: 'warning',
+            summary: 'Session revoked because registered device changed or was revoked',
+            details: `Session device ${session.installationId} no longer matches the active device.`,
+          },
+        );
+
+        if (revoked) {
+          try {
+            await createFirestoreNotification({
+              userId: user.id,
+              recipientEmail: user.email,
+              category: 'security_alert',
+              subject: 'Security Alert: Session revoked after device change',
+              bodyPreview: `An older session was automatically revoked on ${new Date().toUTCString()} because your active registered device changed.`,
+            });
+          } catch (notificationError) {
+            console.error('Could not create device-revocation notification:', notificationError);
+          }
+        }
+
+        res.status(401).json({
+          code: 'SESSION_REVOKED',
+          error: 'Your session was revoked because this account was transferred or revoked.',
+        });
+        return;
+      }
+
+      if (
+        incomingDevice.installationId &&
+        incomingDevice.installationId !== activeDevice.installationId
+      ) {
+        const revoked = await revokeStoredSessionWithAudit(
+          session.id,
+          'spoofed_or_mismatched_device_header',
+          {
+            actorUserId: user.id,
+            actorEmail: user.email,
+            actorRole: effectiveRole,
+            eventType: 'SUSPICIOUS_SESSION_DEVICE_MISMATCH',
+            severity: 'critical',
+            summary: 'Session token presented from a different installation identifier',
+            details: `Token bound to ${activeDevice.installationId} presented from ${incomingDevice.installationId}.`,
+          },
+        );
+
+        if (revoked) {
+          try {
+            await createFirestoreNotification({
+              userId: user.id,
+              recipientEmail: user.email,
+              category: 'security_alert',
+              subject: 'Security Alert: Suspicious session access blocked',
+              bodyPreview: `A session token presented from an unregistered device (${incomingDevice.deviceName}) was blocked and revoked on ${new Date().toUTCString()}.`,
+            });
+          } catch (notificationError) {
+            console.error('Could not create device-mismatch notification:', notificationError);
+          }
+        }
+
+        res.status(401).json({
+          code: 'DEVICE_MISMATCH',
+          error:
+            'This account is already registered to another device. Please complete the device-change verification process or contact support.',
+        });
+        return;
+      }
+    }
+
+    req.userId = user.id;
+    req.sessionId = session.id;
+    req.userRole = effectiveRole;
+    req.deviceId = activeDevice?.id ?? undefined;
+    next();
+  })().catch((error: unknown) => {
+    console.error('Firestore authentication check failed:', error);
+    if (!res.headersSent) {
+      res.status(503).json({
+        error: 'Authentication service temporarily unavailable. Please try again.',
+      });
+    }
+  });
 }
 
 function requireRole(...allowedRoles: UserRole[]) {
   return (req: AuthedRequest, res: Response, next: NextFunction): void => {
-    if (!req.userRole || !allowedRoles.includes(req.userRole)) {
-      const store = ensureStore();
-      const user = store.users.find((u) => u.id === req.userId);
-      appendAuditLog(store, {
-        actorUserId: req.userId ?? null,
-        actorEmail: user?.email ?? 'unknown',
-        actorRole: req.userRole ?? 'unknown',
-        eventType: 'UNAUTHORISED_ROLE_ENDPOINT_ACCESS',
-        severity: 'critical',
-        summary: `Blocked access to restricted endpoint ${req.originalUrl}`,
-        details: `User role ${req.userRole} attempted endpoint requiring [${allowedRoles.join(', ')}].`,
-      });
-      saveStore(store);
-      res.status(403).json({ error: 'Access denied for your account role.' });
-      return;
-    }
-    next();
+    void (async () => {
+      if (!req.userRole || !allowedRoles.includes(req.userRole)) {
+        let actorEmail = 'unknown';
+
+        if (req.userId) {
+          const user = await getStoredUser(req.userId);
+          actorEmail = user?.email ?? 'unknown';
+        }
+
+        const auditRef = firestoreRefs.securityAuditLogs().doc();
+        await auditRef.create({
+          id: auditRef.id,
+          timestamp: new Date().toISOString(),
+          actorUserId: req.userId ?? null,
+          actorEmail,
+          actorRole: req.userRole ?? 'unknown',
+          eventType: 'UNAUTHORISED_ROLE_ENDPOINT_ACCESS',
+          severity: 'critical',
+          summary: `Blocked access to restricted endpoint ${req.originalUrl}`,
+          details: `User role ${req.userRole} attempted endpoint requiring [${allowedRoles.join(', ')}].`,
+        });
+
+        res.status(403).json({ error: 'Access denied for your account role.' });
+        return;
+      }
+
+      next();
+    })().catch((error: unknown) => {
+      console.error('Firestore role authorisation check failed:', error);
+      if (!res.headersSent) {
+        res.status(503).json({
+          error: 'Authentication service temporarily unavailable. Please try again.',
+        });
+      }
+    });
   };
 }
 
@@ -477,6 +529,25 @@ function checkMfaStepUp(req: AuthedRequest, res: Response, next: NextFunction): 
   }
 }
 
+function storedBackendRoute(handler: (req: AuthedRequest, res: Response) => Promise<void>) {
+  return (req: AuthedRequest, res: Response) => {
+    void handler(req,res).catch(error => {
+      if (res.headersSent) return;
+      if (error instanceof BackendMigrationError) {
+        res.status(error.status).json({ error: error.message, ...(error.code ? { code: error.code } : {}) });
+        return;
+      }
+      console.error('Firestore backend operation failed:',error);
+      res.status(500).json({error:'Unable to complete the request. Please try again.'});
+    });
+  };
+}
+async function requireStoredAccount(req: AuthedRequest) {
+  const user=await getStoredUser(req.userId!);
+  if (!user) throw new BackendMigrationError(401,'Account not found.');
+  return user;
+}
+
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
@@ -513,77 +584,69 @@ async function startServer() {
     }),
   );
 
-  // Seed admin from env if explicitly configured
-  {
-    const initialStore = ensureStore();
-    seedInitialAdminIfConfigured(initialStore);
-  }
+  // Initialize pricing and optionally seed the first administrator in Firestore.
+  await initializeStoredBackend();
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
   });
 
-  // Public admin-configured pricing view & company package calculator
-  app.get('/api/pricing', (_req, res) => {
-    const store = ensureStore();
-    res.json({
-      pricing: store.pricingConfig,
-      packages: {
-        pkg_5: {
-          monthly: calculateCompanyPricingBreakdown(store.pricingConfig, 'pkg_5', 5, 'monthly'),
-          annual: calculateCompanyPricingBreakdown(store.pricingConfig, 'pkg_5', 5, 'annual'),
-        },
-        pkg_10: {
-          monthly: calculateCompanyPricingBreakdown(store.pricingConfig, 'pkg_10', 10, 'monthly'),
-          annual: calculateCompanyPricingBreakdown(store.pricingConfig, 'pkg_10', 10, 'annual'),
-        },
-      },
-    });
+  // Read all public prices from the authoritative Firestore configuration.
+  app.get('/api/pricing', storedBackendRoute(async (_req,res)=>{
+    const pricing=await getStoredPricing();
+    res.json({pricing,packages:{
+      pkg_5:{monthly:calculateCompanyPricingBreakdown(pricing,'pkg_5',5,'monthly'),annual:calculateCompanyPricingBreakdown(pricing,'pkg_5',5,'annual')},
+      pkg_10:{monthly:calculateCompanyPricingBreakdown(pricing,'pkg_10',10,'monthly'),annual:calculateCompanyPricingBreakdown(pricing,'pkg_10',10,'annual')},
+    }});
+  }));
+  app.get('/api/pricing/calculate-company',storedBackendRoute(async(req,res)=>{
+    const pricing=await getStoredPricing();
+    const raw=req.query.packageType;
+    const packageType:CompanyPackageType=raw==='pkg_10'||raw==='pkg_10_plus'?raw:'pkg_5';
+    const cycle:BillingCycle=req.query.cycle==='annual'?'annual':'monthly';
+    const seats=Number(req.query.seats)||(packageType==='pkg_10'?10:5);
+    if (!Number.isFinite(seats) || seats<1 || seats>400) throw new BackendMigrationError(400,'Invalid seat count.');
+    res.json({breakdown:calculateCompanyPricingBreakdown(pricing,packageType,seats,cycle)});
+  }));
+
+  // First-Run Admin bootstrap status & claim (Firestore-backed)
+  app.get('/api/auth/admin/bootstrap-status', async (_req, res) => {
+    try {
+      const [adminRoles, adminUsers] = await Promise.all([
+        firestoreRefs.userRoles().where('role', '==', 'admin').limit(1).get(),
+        firestoreRefs.users().where('role', '==', 'admin').get(),
+      ]);
+      const hasAdmin = !adminRoles.empty || adminUsers.docs.some(d => d.get('id') === d.id);
+      const envConfigured = Boolean(process.env.ADMIN_BOOTSTRAP_PASSWORD?.trim());
+      res.json({ needsBootstrap: IS_NON_PROD && !hasAdmin && !envConfigured, hasAdmin });
+    } catch (error) {
+      console.error('Admin bootstrap status lookup failed:', error);
+      res.status(500).json({ error: 'Unable to check administrator setup status.' });
+    }
   });
 
-  app.get('/api/pricing/calculate-company', (req, res) => {
-    const store = ensureStore();
-    const pkgRaw = typeof req.query.packageType === 'string' ? req.query.packageType : 'pkg_5';
-    const packageType: CompanyPackageType =
-      pkgRaw === 'pkg_10' || pkgRaw === 'pkg_10_plus' ? pkgRaw : 'pkg_5';
-    const cycle: BillingCycle = req.query.cycle === 'annual' ? 'annual' : 'monthly';
-    const seats = Number(req.query.seats) || (packageType === 'pkg_10' ? 10 : 5);
-    res.json({
-      breakdown: calculateCompanyPricingBreakdown(store.pricingConfig, packageType, seats, cycle),
-    });
-  });
-
-  // First-Run Admin bootstrap status & claim (only active when 0 admins exist & no ADMIN_BOOTSTRAP_PASSWORD env)
-  app.get('/api/auth/admin/bootstrap-status', (_req, res) => {
-    const store = ensureStore();
-    const hasAdmin = store.users.some((u) => getUserEffectiveRole(store, u) === 'admin');
-    const envConfigured = Boolean(process.env.ADMIN_BOOTSTRAP_PASSWORD?.trim());
-    res.json({ needsBootstrap: !hasAdmin && !envConfigured, hasAdmin });
-  });
-
-  app.post('/api/auth/admin/bootstrap-claim', (req, res) => {
-    const store = ensureStore();
-    const hasAdmin = store.users.some((u) => getUserEffectiveRole(store, u) === 'admin');
-    if (hasAdmin || process.env.ADMIN_BOOTSTRAP_PASSWORD?.trim()) {
+  app.post('/api/auth/admin/bootstrap-claim', async (req, res) => {
+    if (!IS_NON_PROD || process.env.ADMIN_BOOTSTRAP_PASSWORD?.trim()) {
       res.status(403).json({ error: 'Administrator account is already configured.' });
       return;
     }
 
-    const emailRaw = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-    const fullName = typeof req.body?.fullName === 'string' ? req.body.fullName.trim() : '';
+    const emailRaw = typeof req.body?.email === 'string'
+      ? req.body.email.trim().toLowerCase()
+      : '';
+    const fullName = typeof req.body?.fullName === 'string'
+      ? req.body.fullName.trim()
+      : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
     if (!emailRaw || !emailRaw.includes('@')) {
       res.status(400).json({ error: 'Valid administrator email is required.' });
       return;
     }
+
     const pwErr = validatePasswordStrength(password);
     if (pwErr) {
       res.status(400).json({ error: pwErr });
-      return;
-    }
-    if (store.users.some((u) => u.email === emailRaw)) {
-      res.status(409).json({ error: 'An account with this email already exists.' });
       return;
     }
 
@@ -591,6 +654,7 @@ async function startServer() {
     const now = new Date().toISOString();
     const salt = crypto.randomBytes(16).toString('hex');
     const adminId = `usr_${crypto.randomUUID()}`;
+
     const adminUser: StoredUser = {
       id: adminId,
       email: emailRaw,
@@ -630,15 +694,9 @@ async function startServer() {
       lastLoginAt: now,
     };
 
-    store.users.push(adminUser);
-    store.userRoles.push({
-      userId: adminId,
-      role: 'admin',
-      assignedBy: 'first_run_bootstrap',
-      assignedAt: now,
-    });
-
     let activeDevice: StoredDevice | null = null;
+    let deviceChange = null;
+
     if (devInfo.installationId) {
       activeDevice = {
         id: `dev_${crypto.randomUUID()}`,
@@ -653,8 +711,8 @@ async function startServer() {
         activatedAt: now,
         lastActiveAt: now,
       };
-      store.registeredDevices.push(activeDevice);
-      store.deviceChangeHistory.push({
+
+      deviceChange = {
         id: `dch_${crypto.randomUUID()}`,
         userId: adminId,
         previousDeviceId: null,
@@ -666,28 +724,70 @@ async function startServer() {
         reason: 'initial_registration',
         isFree: true,
         feePaid: 0,
-        currency: store.pricingConfig.currency,
+        currency: 'ZAR',
         paymentReference: null,
         adminOverrideByUserId: null,
-      });
+      };
     }
 
-    appendAuditLog(store, {
-      actorUserId: adminId,
-      actorEmail: emailRaw,
-      actorRole: 'admin',
-      eventType: 'ADMIN_BOOTSTRAP_CLAIMED',
-      severity: 'info',
-      summary: 'First-run administrator account created with MFA enabled',
-      details: `Device: ${activeDevice?.deviceName ?? 'None'}`,
-    });
+    const sessionId = `sess_${crypto.randomUUID()}`;
+    const token = signSessionToken(sessionId, adminId, 'admin');
+    const session: StoredSession = {
+      id: sessionId,
+      userId: adminId,
+      role: 'admin',
+      deviceId: activeDevice?.id ?? null,
+      installationId: activeDevice?.installationId ?? null,
+      tokenHash: hashOpaqueToken(token),
+      active: true,
+      createdAt: now,
+      lastSeenAt: now,
+      expiresAt: new Date(Date.now() + 30 * 86_400_000).toISOString(),
+    };
 
-    const { token } = createSingleActiveSession(store, adminUser, 'admin', activeDevice);
-    saveStore(store);
-    res.status(201).json({ token, user: buildPublicUser(store, adminUser) });
+    try {
+      await createStoredBootstrapAdmin({
+        user: adminUser,
+        roleAssignment: {
+          userId: adminId,
+          role: 'admin',
+          assignedBy: 'first_run_bootstrap',
+          assignedAt: now,
+        },
+        device: activeDevice,
+        deviceChange,
+        session,
+        audit: {
+          actorUserId: adminId,
+          actorEmail: emailRaw,
+          actorRole: 'admin',
+          eventType: 'ADMIN_BOOTSTRAP_CLAIMED',
+          severity: 'info',
+          summary: 'First-run administrator account created with MFA enabled',
+          details: `Device: ${activeDevice?.deviceName ?? 'None'}`,
+        },
+      });
+
+      const publicUser = await buildStoredPublicUser(adminUser);
+      res.status(201).json({ token, user: publicUser });
+    } catch (error) {
+      const code = error instanceof Error ? error.message : '';
+
+      if (code === 'ADMINISTRATOR_ALREADY_CONFIGURED') {
+        res.status(403).json({ error: 'Administrator account is already configured.' });
+        return;
+      }
+      if (code === 'EMAIL_ALREADY_REGISTERED') {
+        res.status(409).json({ error: 'An account with this email already exists.' });
+        return;
+      }
+
+      console.error('Admin bootstrap claim failed:', error);
+      res.status(500).json({ error: 'Unable to create administrator account.' });
+    }
   });
 
-  // Registration with Email Verification Requirement (Never exposes plaintext password in email records)
+  // Registration with Firestore-backed Email Verification
   app.post('/api/auth/register', async (req, res) => {
     const emailRaw = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
@@ -727,15 +827,10 @@ async function startServer() {
       res.status(400).json({ error: 'Please accept the Terms and Conditions to continue.' });
       return;
     }
+
     const pwErr = validatePasswordStrength(password);
     if (pwErr) {
       res.status(400).json({ error: pwErr });
-      return;
-    }
-
-    const store = ensureStore();
-    if (store.users.some((u) => u.email === emailRaw)) {
-      res.status(409).json({ error: 'An account with this email already exists.' });
       return;
     }
 
@@ -745,15 +840,19 @@ async function startServer() {
     const userId = `usr_${crypto.randomUUID()}`;
     const assignedRole: UserRole = accountType === 'company' ? 'company_admin' : 'client';
 
+    let company: StoredCompany | undefined;
+    let companyMember: StoredCompanyMember | undefined;
+    let companyLicence: StoredCompanyLicence | undefined;
     let companyId: string | null = null;
+
     if (accountType === 'company') {
       companyId = `cmp_${crypto.randomUUID()}`;
-      const newCompany: StoredCompany = {
+      company = {
         id: companyId,
         name: companyName,
         ownerUserId: userId,
         packageType: 'pkg_5',
-        seatLimit: 1, // Upgraded upon verified Company Package payment (5 / 10 / 10+)
+        seatLimit: 1,
         billingCycle: 'monthly',
         subscription: {
           plan: 'free',
@@ -763,8 +862,7 @@ async function startServer() {
         },
         createdAt: now,
       };
-      store.companies.push(newCompany);
-      store.companyMembers.push({
+      companyMember = {
         id: `mem_${crypto.randomUUID()}`,
         companyId,
         userId,
@@ -777,8 +875,8 @@ async function startServer() {
         joinedAt: now,
         revokedAt: null,
         lastLoginAt: null,
-      });
-      store.companyLicences.push({
+      };
+      companyLicence = {
         id: `lic_${crypto.randomUUID()}`,
         companyId,
         seatNumber: 1,
@@ -786,7 +884,7 @@ async function startServer() {
         assignedUserId: userId,
         status: 'assigned',
         assignedAt: now,
-      });
+      };
     }
 
     const newUser: StoredUser = {
@@ -828,34 +926,44 @@ async function startServer() {
       lastLoginAt: null,
     };
 
-    store.users.push(newUser);
-    store.userRoles.push({
-      userId,
-      role: assignedRole,
-      assignedBy: 'self_registration',
-      assignedAt: now,
-    });
+    try {
+      await createStoredUserWithCompany({
+        user: newUser,
+        roleAssignment: {
+          userId,
+          role: assignedRole,
+          assignedBy: 'self_registration',
+          assignedAt: now,
+        },
+        company,
+        companyMember,
+        companyLicence,
+        audit: {
+          actorUserId: userId,
+          actorEmail: emailRaw,
+          actorRole: assignedRole,
+          eventType: 'USER_REGISTERED_PENDING_VERIFICATION',
+          severity: 'info',
+          summary: 'New account registered; awaiting email verification',
+          details: `Account type: ${accountType}. Verification email delivery attempted after account creation.`,
+        },
+      });
+    } catch (error) {
+      if (error instanceof Error && error.message === 'EMAIL_ALREADY_REGISTERED') {
+        res.status(409).json({ error: 'An account with this email already exists.' });
+        return;
+      }
+      console.error('Firestore registration failed:', error);
+      res.status(503).json({ error: 'Registration is temporarily unavailable. Please try again.' });
+      return;
+    }
 
-    const emailDelivery = await deliverAuthEmail(store, {
-      userId,
-      recipientEmail: emailRaw,
-      category: 'email_verification',
+    const emailDelivery = await sendTransactionalEmail({
+      to: emailRaw,
       subject: 'Verify your email for CABINETORA',
-      bodyPreview: `Hello ${fullName},\n\nEnter this 6-digit verification code (expires in 30 minutes) to verify your CABINETORA email and register your device:\n\n${code}`,
-      channels: ['email'],
+      text: `Hello ${fullName},\n\nEnter this 6-digit verification code (expires in 30 minutes) to verify your CABINETORA email and register your device:\n\n${code}`,
     });
 
-    appendAuditLog(store, {
-      actorUserId: userId,
-      actorEmail: emailRaw,
-      actorRole: assignedRole,
-      eventType: 'USER_REGISTERED_PENDING_VERIFICATION',
-      severity: 'info',
-      summary: 'New account registered; awaiting email verification',
-      details: `Account type: ${accountType}. Email verification code dispatched (live email sent: ${emailDelivery.sent}).`,
-    });
-
-    saveStore(store);
     res.status(201).json({
       requiresVerification: true,
       email: emailRaw,
@@ -868,37 +976,57 @@ async function startServer() {
 
   app.post('/api/auth/resend-verification', async (req, res) => {
     const emailRaw = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-    const store = ensureStore();
-    const user = store.users.find((u) => u.email === emailRaw);
-    if (!user) {
-      res.status(404).json({ error: 'Account not found.' });
+    if (!emailRaw) {
+      res.status(400).json({ error: 'Email is required.' });
       return;
     }
-    if (user.emailVerified) {
-      res.json({ alreadyVerified: true });
-      return;
+
+    try {
+      const user = await getStoredUserByEmail(emailRaw);
+      if (!user) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      if (user.emailVerified) {
+        res.json({ alreadyVerified: true });
+        return;
+      }
+
+      const code = generateNumericCode(6);
+      const rotation = await rotateStoredVerificationCode(
+        user.id,
+        hashOpaqueToken(code),
+        new Date(Date.now() + 30 * 60_000).toISOString(),
+      );
+
+      if (rotation === 'not_found') {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      if (rotation === 'already_verified') {
+        res.json({ alreadyVerified: true });
+        return;
+      }
+
+      const emailDelivery = await sendTransactionalEmail({
+        to: user.email,
+        subject: 'New verification code for CABINETORA',
+        text: `Your new CABINETORA verification code is:\n\n${code}\n\nThis code is valid for 30 minutes.`,
+      });
+
+      res.json({
+        ok: true,
+        emailConfigured: emailDelivery.configured,
+        emailSent: emailDelivery.sent,
+        ...(IS_NON_PROD && !emailDelivery.sent ? { sandboxVerificationCode: code } : {}),
+      });
+    } catch (error) {
+      console.error('Firestore verification-code resend failed:', error);
+      res.status(503).json({ error: 'Unable to resend the verification code right now.' });
     }
-    const code = generateNumericCode(6);
-    user.verificationCodeHash = hashOpaqueToken(code);
-    user.verificationExpiresAt = new Date(Date.now() + 30 * 60_000).toISOString();
-    const emailDelivery = await deliverAuthEmail(store, {
-      userId: user.id,
-      recipientEmail: user.email,
-      category: 'email_verification',
-      subject: 'New verification code for CABINETORA',
-      bodyPreview: `Your new CABINETORA verification code is:\n\n${code}\n\nThis code is valid for 30 minutes.`,
-      channels: ['email'],
-    });
-    saveStore(store);
-    res.json({
-      ok: true,
-      emailConfigured: emailDelivery.configured,
-      emailSent: emailDelivery.sent,
-      ...(IS_NON_PROD && !emailDelivery.sent ? { sandboxVerificationCode: code } : {}),
-    });
   });
 
-  // Email verification -> activates account & sends Welcome email (NO plaintext password!)
+  // Email verification activates the account and issues a one-time password setup link.
   app.post('/api/auth/verify-email', async (req, res) => {
     const emailRaw = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
     const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
@@ -908,156 +1036,210 @@ async function startServer() {
       return;
     }
 
-    const store = ensureStore();
-    const user = store.users.find((u) => u.email === emailRaw);
-    if (!user) {
-      res.status(404).json({ error: 'Account not found.' });
-      return;
-    }
-    if (user.emailVerified && user.status === 'active') {
-      const hasDevice = store.registeredDevices.some(
-        (d) => d.userId === user.id && d.status === 'active',
+    try {
+      const user = await getStoredUserByEmail(emailRaw);
+      if (!user) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+
+      if (user.emailVerified && user.status === 'active') {
+        const activeDevice = await getActiveStoredDevice(user.id);
+        res.json({ verified: true, requiresDeviceRegistration: !activeDevice });
+        return;
+      }
+
+      const now = new Date().toISOString();
+      const oneTimeResetToken = crypto.randomBytes(24).toString('hex');
+      const resetTokenExpiresAt = new Date(Date.now() + 24 * 60 * 60_000).toISOString();
+      const effectiveRole = await getStoredUserRole(user.id, user.role);
+
+      const result = await verifyStoredUserEmail(
+        user.id,
+        hashOpaqueToken(code),
+        now,
+        hashOpaqueToken(oneTimeResetToken),
+        resetTokenExpiresAt,
+        {
+          actorUserId: user.id,
+          actorEmail: user.email,
+          actorRole: effectiveRole,
+          eventType: 'EMAIL_VERIFIED',
+          severity: 'info',
+          summary: 'Account email verified; welcome notification dispatched',
+          details: 'Password excluded from notification payload; one-time expiring reset link issued.',
+        },
       );
-      res.json({ verified: true, requiresDeviceRegistration: !hasDevice });
-      return;
+
+      if (result === 'not_found') {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      if (result === 'invalid_code') {
+        res.status(400).json({ error: 'Verification code is invalid or expired.' });
+        return;
+      }
+      if (result === 'already_verified') {
+        const activeDevice = await getActiveStoredDevice(user.id);
+        res.json({ verified: true, requiresDeviceRegistration: !activeDevice });
+        return;
+      }
+
+      const pkgLabel =
+        user.accountType === 'company'
+          ? 'Company Trial / Pending Package Selection'
+          : 'Individual Free Trial (1 Project)';
+      const baseAppUrl = resolvePublicAppUrl(req);
+
+      await sendTransactionalEmail({
+        to: user.email,
+        subject: 'Welcome to CABINETORA — Account Verified',
+        text: `Welcome ${user.fullName}!\n\nEmail: ${user.email}\nAccount Type: ${user.accountType}\nPlan: ${pkgLabel}\nLogin: ${baseAppUrl}\n\nOne-time password setup/reset link (expires in 24h): ${baseAppUrl}?resetToken=${oneTimeResetToken}\n\nNote: Passwords are never transmitted by email.`,
+      });
+
+      const activeDevice = await getActiveStoredDevice(user.id);
+      res.json({
+        verified: true,
+        requiresDeviceRegistration: !activeDevice,
+        message: 'Email verified. Please register your authorised device to enter the workspace.',
+      });
+    } catch (error) {
+      console.error('Firestore email verification failed:', error);
+      res.status(503).json({ error: 'Email verification is temporarily unavailable. Please try again.' });
     }
-
-    const expMs = user.verificationExpiresAt ? new Date(user.verificationExpiresAt).getTime() : 0;
-    if (
-      !user.verificationCodeHash ||
-      hashOpaqueToken(code) !== user.verificationCodeHash ||
-      Date.now() > expMs
-    ) {
-      res.status(400).json({ error: 'Verification code is invalid or expired.' });
-      return;
-    }
-
-    user.emailVerified = true;
-    user.status = 'active';
-    user.verificationCodeHash = null;
-    user.verificationExpiresAt = null;
-
-    // One-time expiring password setup/reset link for Welcome email (never plaintext passwords)
-    const oneTimeResetToken = crypto.randomBytes(24).toString('hex');
-    user.passwordResetTokenHash = hashOpaqueToken(oneTimeResetToken);
-    user.passwordResetExpiresAt = new Date(Date.now() + 24 * 60 * 60_000).toISOString();
-
-    const pkgLabel =
-      user.accountType === 'company' ? 'Company Trial / Pending Package Selection' : 'Individual Free Trial (1 Project)';
-
-    const baseAppUrl = resolvePublicAppUrl(req);
-    await deliverAuthEmail(store, {
-      userId: user.id,
-      recipientEmail: user.email,
-      category: 'welcome',
-      subject: 'Welcome to CABINETORA — Account Verified',
-      bodyPreview: `Welcome ${user.fullName}!\n\nEmail: ${user.email}\nAccount Type: ${user.accountType}\nPlan: ${pkgLabel}\nLogin: ${baseAppUrl}\n\nOne-time password setup/reset link (expires in 24h): ${baseAppUrl}?resetToken=${oneTimeResetToken}\n\nNote: Passwords are never transmitted by email.`,
-    });
-
-    appendAuditLog(store, {
-      actorUserId: user.id,
-      actorEmail: user.email,
-      actorRole: getUserEffectiveRole(store, user),
-      eventType: 'EMAIL_VERIFIED',
-      severity: 'info',
-      summary: 'Account email verified; welcome notification dispatched',
-      details: 'Password excluded from notification payload; one-time expiring reset link issued.',
-    });
-
-    saveStore(store);
-    const hasDevice = store.registeredDevices.some(
-      (d) => d.userId === user.id && d.status === 'active',
-    );
-    res.json({
-      verified: true,
-      requiresDeviceRegistration: !hasDevice,
-      message: 'Email verified. Please register your authorised device to enter the workspace.',
-    });
   });
 
   // Password reset request & confirmation (one-time expiring link sent exclusively to registered email)
   app.post('/api/auth/password-reset/request', async (req, res) => {
-    const emailRaw = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-    const store = ensureStore();
-    const user = store.users.find((u) => u.email === emailRaw);
+    const emailRaw = typeof req.body?.email === 'string'
+      ? req.body.email.trim().toLowerCase()
+      : '';
     const baseAppUrl = resolvePublicAppUrl(req);
     let emailConfigured = isEmailTransportConfigured();
     let emailSent = false;
 
-    if (user) {
-      const token = crypto.randomBytes(24).toString('hex');
-      user.passwordResetTokenHash = hashOpaqueToken(token);
-      user.passwordResetExpiresAt = new Date(Date.now() + 60 * 60_000).toISOString();
-      const resetUrl = `${baseAppUrl}?resetToken=${token}`;
-      const result = await deliverAuthEmail(store, {
-        userId: user.id,
-        recipientEmail: user.email,
-        category: 'password_reset',
-        subject: 'Password reset link for CABINETORA',
-        bodyPreview: `Hello ${user.fullName},\n\nUse this one-time password reset link (expires in 1 hour):\n\n${resetUrl}\n\nIf you did not request this password reset, you can safely ignore this email.`,
-        channels: ['email'],
-      });
-      emailConfigured = result.configured;
-      emailSent = result.sent;
-      if (!result.sent && IS_NON_PROD) {
-        console.log(`[DEV ONLY] Password reset link for ${user.email}: ${resetUrl}`);
-      }
-      saveStore(store);
-    }
+    try {
+      const user = emailRaw ? await getStoredUserByEmail(emailRaw) : null;
 
-    res.json({
-      ok: true,
-      emailConfigured,
-      emailSent,
-      message: emailConfigured
-        ? 'If an account matches that email, a one-time password reset link has been sent to your registered inbox.'
-        : 'Email transport (RESEND_API_KEY or SMTP settings) is not configured on the server yet. Configure email credentials in Secrets to receive password reset emails.',
-    });
+      if (user) {
+        const token = crypto.randomBytes(24).toString('hex');
+        const tokenHash = hashOpaqueToken(token);
+        const expiresAt = new Date(Date.now() + 60 * 60_000).toISOString();
+        const stored = await createStoredPasswordResetToken(
+          user.id,
+          tokenHash,
+          expiresAt,
+        );
+
+        if (stored) {
+          const resetUrl = `${baseAppUrl}?resetToken=${token}`;
+          const result = await sendTransactionalEmail({
+            to: user.email,
+            subject: 'Password reset link for CABINETORA',
+            text: `Hello ${user.fullName},\n\nUse this one-time password reset link (expires in 1 hour):\n\n${resetUrl}\n\nIf you did not request this reset, you can safely ignore this email.`,
+          });
+          emailConfigured = result.configured;
+          emailSent = result.sent;
+
+          if (!result.sent && IS_NON_PROD) {
+            console.log(`[DEV ONLY] Password reset link for ${user.email}: ${resetUrl}`);
+          }
+        }
+      }
+
+      res.json({
+        ok: true,
+        emailConfigured,
+        emailSent,
+        message: emailConfigured
+          ? 'If an account matches that email, a one-time password reset link has been sent to your registered inbox.'
+          : 'Email transport (RESEND_API_KEY or SMTP settings) is not configured on the server yet. Configure email credentials in Secrets to receive password reset emails.',
+      });
+    } catch (error) {
+      console.error('Firestore password-reset request failed:', error);
+      res.status(503).json({
+        error: 'Password reset is temporarily unavailable. Please try again.',
+      });
+    }
   });
 
-  app.post('/api/auth/password-reset/confirm', (req, res) => {
-    const token = typeof req.body?.resetToken === 'string' ? req.body.resetToken.trim() : '';
-    const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+  app.post('/api/auth/password-reset/confirm', async (req, res) => {
+    const token = typeof req.body?.resetToken === 'string'
+      ? req.body.resetToken.trim()
+      : '';
+    const newPassword = typeof req.body?.newPassword === 'string'
+      ? req.body.newPassword
+      : '';
     const pwErr = validatePasswordStrength(newPassword);
+
     if (pwErr) {
       res.status(400).json({ error: pwErr });
       return;
     }
-    const store = ensureStore();
-    const hash = hashOpaqueToken(token);
-    const user = store.users.find(
-      (u) =>
-        u.passwordResetTokenHash === hash &&
-        u.passwordResetExpiresAt &&
-        new Date(u.passwordResetExpiresAt).getTime() > Date.now(),
-    );
-    if (!user) {
+
+    if (!token) {
       res.status(400).json({ error: 'Password reset token is invalid or expired.' });
       return;
     }
-    const salt = crypto.randomBytes(16).toString('hex');
-    user.passwordSalt = salt;
-    user.passwordHash = hashPassword(newPassword, salt);
-    user.passwordResetTokenHash = null;
-    user.passwordResetExpiresAt = null;
-    // Revoke existing sessions on password reset
-    for (const s of store.sessions) {
-      if (s.userId === user.id && s.active) {
-        s.active = false;
-        s.revokedReason = 'password_reset';
+
+    try {
+      const tokenHash = hashOpaqueToken(token);
+      const tokenSnapshot = await firestoreRefs.passwordResetToken(tokenHash).get();
+
+      if (!tokenSnapshot.exists) {
+        res.status(400).json({ error: 'Password reset token is invalid or expired.' });
+        return;
       }
+
+      const tokenData = tokenSnapshot.data() as { userId?: string };
+      if (!tokenData.userId) {
+        res.status(400).json({ error: 'Password reset token is invalid or expired.' });
+        return;
+      }
+
+      const user = await getStoredUser(tokenData.userId);
+      if (!user) {
+        res.status(400).json({ error: 'Password reset token is invalid or expired.' });
+        return;
+      }
+
+      const effectiveRole = await getStoredUserRole(user.id, user.role);
+      const salt = crypto.randomBytes(16).toString('hex');
+      const result = await completeStoredPasswordReset(
+        tokenHash,
+        salt,
+        hashPassword(newPassword, salt),
+        new Date().toISOString(),
+        {
+          actorUserId: user.id,
+          actorEmail: user.email,
+          actorRole: effectiveRole,
+          eventType: 'PASSWORD_RESET_COMPLETED',
+          severity: 'info',
+          summary: 'User completed password reset via one-time link',
+          details: 'Existing active sessions revoked.',
+        },
+      );
+
+      if (result === 'invalid_token') {
+        res.status(400).json({ error: 'Password reset token is invalid or expired.' });
+        return;
+      }
+
+      if (result === 'too_many_sessions') {
+        res.status(503).json({
+          error: 'Password reset cannot be completed automatically because this account has too many active sessions. Please contact support.',
+        });
+        return;
+      }
+
+      res.json({ ok: true });
+    } catch (error) {
+      console.error('Firestore password-reset confirmation failed:', error);
+      res.status(503).json({
+        error: 'Password reset is temporarily unavailable. Please try again.',
+      });
     }
-    appendAuditLog(store, {
-      actorUserId: user.id,
-      actorEmail: user.email,
-      actorRole: getUserEffectiveRole(store, user),
-      eventType: 'PASSWORD_RESET_COMPLETED',
-      severity: 'info',
-      summary: 'User completed password reset via one-time link',
-      details: 'Existing active sessions revoked.',
-    });
-    saveStore(store);
-    res.json({ ok: true });
   });
 
   // Device challenge generation
@@ -1071,9 +1253,13 @@ async function startServer() {
   });
 
   // Initial Device Registration right after email verification
-  app.post('/api/devices/register', (req, res) => {
-    const emailRaw = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  app.post('/api/devices/register', async (req, res) => {
+    const emailRaw = typeof req.body?.email === 'string'
+      ? req.body.email.trim().toLowerCase()
+      : '';
+    const password = typeof req.body?.password === 'string'
+      ? req.body.password
+      : '';
     const devInfo = extractDeviceFromReq(req);
 
     if (!emailRaw || !password) {
@@ -1085,57 +1271,33 @@ async function startServer() {
       return;
     }
 
-    const store = ensureStore();
-    const user = store.users.find((u) => u.email === emailRaw);
-    if (!user || !verifyPassword(password, user.passwordSalt, user.passwordHash)) {
-      res.status(401).json({ error: 'Invalid credentials.' });
-      return;
-    }
-    if (!user.emailVerified) {
-      res.status(403).json({
-        code: 'EMAIL_VERIFICATION_REQUIRED',
-        error: 'Please verify your email before registering your device.',
-      });
-      return;
-    }
-    if (user.status !== 'active') {
-      res.status(403).json({ error: `Account is ${user.status}. Please contact support.` });
-      return;
-    }
+    try {
+      const user = await getStoredUserByEmail(emailRaw);
+      if (!user || !verifyPassword(password, user.passwordSalt, user.passwordHash)) {
+        res.status(401).json({ error: 'Invalid credentials.' });
+        return;
+      }
+      if (!user.emailVerified) {
+        res.status(403).json({
+          code: 'EMAIL_VERIFICATION_REQUIRED',
+          error: 'Please verify your email before registering your device.',
+        });
+        return;
+      }
+      if (user.status !== 'active') {
+        res.status(403).json({
+          error: `Account is ${user.status}. Please contact support.`,
+        });
+        return;
+      }
 
-    const existingActive = store.registeredDevices.find(
-      (d) => d.userId === user.id && d.status === 'active',
-    );
-    if (existingActive && existingActive.installationId !== devInfo.installationId) {
-      appendAuditLog(store, {
-        actorUserId: user.id,
-        actorEmail: user.email,
-        actorRole: getUserEffectiveRole(store, user),
-        eventType: 'UNAUTHORISED_DEVICE_REGISTRATION_BLOCKED',
-        severity: 'warning',
-        summary: 'Blocked attempt to register a second device without transfer process',
-        details: `Existing: ${existingActive.deviceName}; Attempted: ${devInfo.deviceName} (${devInfo.installationId})`,
-      });
-      dispatchNotification(store, {
-        userId: user.id,
-        recipientEmail: user.email,
-        category: 'security_alert',
-        subject: 'Security Alert: New device registration blocked',
-        bodyPreview: `An attempt to register "${devInfo.deviceName}" on ${new Date().toUTCString()} was blocked because your account already has an active registered device.`,
-      });
-      saveStore(store);
-      res.status(403).json({
-        code: 'DEVICE_MISMATCH',
-        error:
-          'This account is already registered to another device. Please complete the device-change verification process or contact support.',
-      });
-      return;
-    }
-
-    const now = new Date().toISOString();
-    let activeDevice = existingActive ?? null;
-    if (!activeDevice) {
-      activeDevice = {
+      const now = new Date().toISOString();
+      const role = await getStoredUserRole(user.id, user.role);
+      if (role === 'admin') {
+        res.status(403).json({ error: 'Administrator device registration requires MFA sign-in.' });
+        return;
+      }
+      const device = {
         id: `dev_${crypto.randomUUID()}`,
         userId: user.id,
         installationId: devInfo.installationId,
@@ -1148,412 +1310,390 @@ async function startServer() {
           typeof req.body?.webAuthnCredentialId === 'string'
             ? req.body.webAuthnCredentialId
             : null,
-        status: 'active',
+        status: 'active' as const,
         activatedAt: now,
         lastActiveAt: now,
       };
-      store.registeredDevices.push(activeDevice);
-      store.deviceChangeHistory.push({
-        id: `dch_${crypto.randomUUID()}`,
+
+      const sessionId = `sess_${crypto.randomUUID()}`;
+      const token = signSessionToken(sessionId, user.id, role);
+      const session = {
+        id: sessionId,
         userId: user.id,
-        previousDeviceId: null,
-        previousDeviceName: 'None',
-        newDeviceId: activeDevice.id,
-        newDeviceName: activeDevice.deviceName,
-        changeDate: now,
-        billingMonthKey: getMonthKeyInTimezone(user.billingTimezone),
-        reason: 'initial_registration',
-        isFree: true,
-        feePaid: 0,
-        currency: store.pricingConfig.currency,
-        paymentReference: null,
-        adminOverrideByUserId: null,
+        role,
+        deviceId: device.id,
+        installationId: device.installationId,
+        tokenHash: hashOpaqueToken(token),
+        active: true,
+        createdAt: now,
+        lastSeenAt: now,
+        expiresAt: new Date(Date.now() + 30 * 86_400_000).toISOString(),
+      };
+
+      const registration = await registerStoredDevice({
+        uid: user.id,
+        role,
+        device,
+        session,
       });
 
-      dispatchNotification(store, {
-        userId: user.id,
-        recipientEmail: user.email,
-        category: 'security_alert',
-        subject: 'Device registered on your CABINETORA account',
-        bodyPreview: `Device "${activeDevice.deviceName}" (${activeDevice.platformLabel}) was registered as your single authorised device on ${new Date().toUTCString()}.`,
+      if (registration.status === 'device_mismatch') {
+        res.status(403).json({
+          code: 'DEVICE_MISMATCH',
+          error:
+            'This account is already registered to another device. Please complete the device-change verification process or contact support.',
+        });
+        return;
+      }
+
+      const refreshedUser = await getStoredUser(user.id);
+      if (!refreshedUser) {
+        res.status(503).json({ error: 'Account data could not be loaded. Please try again.' });
+        return;
+      }
+
+      const publicUser = await buildStoredPublicUser(refreshedUser);
+      res.status(201).json({ token, user: publicUser });
+    } catch (error) {
+      console.error('Firestore device registration failed:', error);
+      if (
+        error instanceof Error &&
+        error.message === 'DEVICE_REGISTRATION_ACCOUNT_NOT_ELIGIBLE'
+      ) {
+        res.status(403).json({
+          error: 'Account is not eligible for device registration. Please contact support.',
+        });
+        return;
+      }
+      res.status(503).json({
+        error: 'Device registration is temporarily unavailable. Please try again.',
       });
-      appendAuditLog(store, {
-        actorUserId: user.id,
-        actorEmail: user.email,
-        actorRole: getUserEffectiveRole(store, user),
-        eventType: 'DEVICE_REGISTERED',
-        severity: 'info',
-        summary: 'Primary device registered for account',
-        details: `${activeDevice.deviceName} (${activeDevice.installationId})`,
-      });
-    } else {
-      activeDevice.lastActiveAt = now;
     }
-
-    const role = getUserEffectiveRole(store, user);
-    user.lastLoginAt = now;
-    const { token } = createSingleActiveSession(store, user, role, activeDevice);
-    saveStore(store);
-
-    res.status(201).json({
-      token,
-      user: buildPublicUser(store, user),
-    });
   });
 
   // Unified Login with Role Toggle Check, Admin MFA, 1-Device + 1-Session Enforcement
   app.post('/api/auth/login', async (req, res) => {
-    const emailRaw = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-    const password = typeof req.body?.password === 'string' ? req.body.password : '';
-    const requestedRoleToggle: 'client' | 'admin' | 'support_staff' =
-      req.body?.loginRole === 'admin'
-        ? 'admin'
-        : req.body?.loginRole === 'support_staff'
-          ? 'support_staff'
-          : 'client';
-    const mfaCodeInput = typeof req.body?.mfaCode === 'string' ? req.body.mfaCode.trim() : '';
-    const devInfo = extractDeviceFromReq(req);
+    try {
+      const emailRaw = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+      const password = typeof req.body?.password === 'string' ? req.body.password : '';
+      const requestedRoleToggle: 'client' | 'admin' | 'support_staff' =
+        req.body?.loginRole === 'admin' ? 'admin' :
+        req.body?.loginRole === 'support_staff' ? 'support_staff' : 'client';
+      const mfaCodeInput = typeof req.body?.mfaCode === 'string' ? req.body.mfaCode.trim() : '';
+      const devInfo = extractDeviceFromReq(req);
 
-    if (!emailRaw || !password) {
-      res.status(400).json({ error: 'Email and password are required.' });
-      return;
-    }
-
-    const rateKey = `${emailRaw}|${req.ip}`;
-    if (!checkRateLimit(rateKey, 15, 15 * 60_000)) {
-      const store = ensureStore();
-      appendAuditLog(store, {
-        actorUserId: null,
-        actorEmail: emailRaw,
-        actorRole: requestedRoleToggle,
-        eventType: 'LOGIN_RATE_LIMIT_TRIGGERED',
-        severity: 'critical',
-        summary: 'Excessive login attempts blocked by rate limiter',
-        details: `Target email: ${emailRaw}`,
-      });
-      saveStore(store);
-      res.status(429).json({
-        error: 'Too many login attempts detected. Please wait 15 minutes or contact support.',
-      });
-      return;
-    }
-
-    const store = ensureStore();
-    const user = store.users.find((u) => u.email === emailRaw);
-    if (!user) {
-      res.status(401).json({ error: 'Invalid email or password.' });
-      return;
-    }
-
-    if (user.status === 'locked' && user.lockedUntil && new Date(user.lockedUntil).getTime() > Date.now()) {
-      res.status(423).json({
-        error: 'Account temporarily locked due to repeated suspicious attempts. Contact support or reset your password.',
-      });
-      return;
-    }
-
-    if (!verifyPassword(password, user.passwordSalt, user.passwordHash)) {
-      user.failedLoginAttempts = (user.failedLoginAttempts || 0) + 1;
-      if (user.failedLoginAttempts >= 6) {
-        user.status = 'locked';
-        user.lockedUntil = new Date(Date.now() + 30 * 60_000).toISOString();
-        appendAuditLog(store, {
-          actorUserId: user.id,
-          actorEmail: user.email,
-          actorRole: getUserEffectiveRole(store, user),
-          eventType: 'ACCOUNT_LOCKED_FAILED_ATTEMPTS',
-          severity: 'critical',
-          summary: 'Account locked after repeated failed login attempts',
-          details: `Device: ${devInfo.deviceName}`,
-        });
-        dispatchNotification(store, {
-          userId: user.id,
-          recipientEmail: user.email,
-          category: 'security_alert',
-          subject: 'Security Alert: Your account was temporarily locked',
-          bodyPreview: `Your account was locked for 30 minutes on ${new Date().toUTCString()} after multiple failed sign-in attempts from ${devInfo.deviceName}.`,
-        });
+      if (!emailRaw || !password) {
+        res.status(400).json({ error: 'Email and password are required.' });
+        return;
       }
-      saveStore(store);
-      res.status(401).json({ error: 'Invalid email or password.' });
-      return;
-    }
 
-    user.failedLoginAttempts = 0;
-    user.lockedUntil = null;
-    clearRateLimit(rateKey);
+      const rateKey = `${emailRaw}|${req.ip}`;
+      if (!checkRateLimit(rateKey, 15, 15 * 60_000)) {
+        await createStoredSecurityAuditLog({
+          actorUserId: null, actorEmail: emailRaw, actorRole: requestedRoleToggle,
+          eventType: 'LOGIN_RATE_LIMIT_TRIGGERED', severity: 'critical',
+          summary: 'Excessive login attempts blocked by rate limiter',
+          details: `Target email: ${emailRaw}`,
+        });
+        res.status(429).json({
+          error: 'Too many login attempts detected. Please wait 15 minutes or contact support.',
+        });
+        return;
+      }
 
-    if (!user.emailVerified || user.status === 'pending_verification') {
-      res.status(403).json({
-        code: 'EMAIL_VERIFICATION_REQUIRED',
-        error: 'Please verify your email address before signing in.',
-        email: user.email,
-      });
-      return;
-    }
-    if (user.status === 'suspended' || user.status === 'locked') {
-      res.status(403).json({
-        error: `This account is currently ${user.status}. Please contact Takelight Support or your company admin.`,
-      });
-      return;
-    }
+      const user = await getStoredUserByEmail(emailRaw);
+      if (!user) {
+        res.status(401).json({ error: 'Invalid email or password.' });
+        return;
+      }
 
-    // Strict backend role verification against UI role toggle
-    const actualRole = getUserEffectiveRole(store, user);
-    if (requestedRoleToggle === 'admin' && actualRole !== 'admin') {
-      appendAuditLog(store, {
-        actorUserId: user.id,
-        actorEmail: user.email,
-        actorRole: actualRole,
-        eventType: 'SUSPICIOUS_ADMIN_TOGGLE_LOGIN_DENIED',
-        severity: 'critical',
-        summary: 'Client or non-admin user attempted to sign in using Admin role toggle',
-        details: `Actual role: ${actualRole}; Device: ${devInfo.deviceName}`,
-      });
-      dispatchNotification(store, {
-        userId: user.id,
-        recipientEmail: user.email,
-        category: 'security_alert',
-        subject: 'Security Alert: Unauthorised Admin role login attempt',
-        bodyPreview: `An attempt to access the Administrator portal using your credentials was denied on ${new Date().toUTCString()}.`,
-      });
-      saveStore(store);
-      res.status(403).json({
-        code: 'ROLE_ACCESS_DENIED',
-        error: 'Access denied. Your account is not authorised for Administrator access.',
-      });
-      return;
-    }
+      if (user.status === 'locked' && user.lockedUntil &&
+          new Date(user.lockedUntil).getTime() > Date.now()) {
+        res.status(423).json({
+          error: 'Account temporarily locked due to repeated suspicious attempts. Contact support or reset your password.',
+        });
+        return;
+      }
 
-    if (
-      requestedRoleToggle === 'support_staff' &&
-      actualRole !== 'support_staff' &&
-      actualRole !== 'admin'
-    ) {
-      appendAuditLog(store, {
-        actorUserId: user.id,
-        actorEmail: user.email,
-        actorRole: actualRole,
-        eventType: 'SUSPICIOUS_SUPPORT_TOGGLE_LOGIN_DENIED',
-        severity: 'warning',
-        summary: 'Non-staff user attempted to sign in using Support Staff role toggle',
-        details: `Actual role: ${actualRole}; Device: ${devInfo.deviceName}`,
-      });
-      saveStore(store);
-      res.status(403).json({
-        code: 'ROLE_ACCESS_DENIED',
-        error: 'Access denied. Your account is not authorised for Support Staff access.',
-      });
-      return;
-    }
+      if (!verifyPassword(password, user.passwordSalt, user.passwordHash)) {
+        const now = new Date().toISOString();
+        const actualRole = await getStoredUserRole(user.id, 'client');
+        const failure = await recordStoredLoginFailure({
+          uid: user.id, now, maxAttempts: 6, lockDurationMs: 30 * 60_000,
+          audit: {
+            actorUserId: user.id, actorEmail: user.email, actorRole: actualRole,
+            eventType: 'LOGIN_FAILED', severity: 'warning',
+            summary: 'Invalid password submitted',
+            details: `Device: ${devInfo.deviceName}`,
+          },
+        });
+        if (failure.status === 'locked') {
+          await createFirestoreNotification({
+            userId: user.id, recipientEmail: user.email,
+            category: 'security_alert',
+            subject: 'Security Alert: Your account was temporarily locked',
+            bodyPreview: `Your account was locked for 30 minutes on ${new Date().toUTCString()} after multiple failed sign-in attempts from ${devInfo.deviceName}.`,
+          });
+        }
+        res.status(401).json({ error: 'Invalid email or password.' });
+        return;
+      }
 
-    // Admin MFA enforcement (Authenticator TOTP or single-use Email OTP)
-    if (actualRole === 'admin') {
-      const hasTotp = Boolean(user.totpEnabled && user.totpSecret);
-      if (!mfaCodeInput) {
-        if (hasTotp) {
+      await clearStoredLoginFailures(user.id);
+      clearRateLimit(rateKey);
+
+      if (!user.emailVerified || user.status === 'pending_verification') {
+        res.status(403).json({
+          code: 'EMAIL_VERIFICATION_REQUIRED',
+          error: 'Please verify your email address before signing in.',
+          email: user.email,
+        });
+        return;
+      }
+      if (user.status === 'suspended' || user.status === 'locked') {
+        res.status(403).json({
+          error: `This account is currently ${user.status}. Please contact Takelight Support or your company admin.`,
+        });
+        return;
+      }
+
+      const actualRole = await getStoredUserRole(user.id, 'client');
+      if (requestedRoleToggle === 'admin' && actualRole !== 'admin') {
+        await createStoredSecurityAuditLog({
+          actorUserId: user.id, actorEmail: user.email, actorRole: actualRole,
+          eventType: 'SUSPICIOUS_ADMIN_TOGGLE_LOGIN_DENIED', severity: 'critical',
+          summary: 'Client or non-admin user attempted to sign in using Admin role toggle',
+          details: `Actual role: ${actualRole}; Device: ${devInfo.deviceName}`,
+        });
+        await createFirestoreNotification({
+          userId: user.id, recipientEmail: user.email, category: 'security_alert',
+          subject: 'Security Alert: Unauthorised Admin role login attempt',
+          bodyPreview: `An attempt to access the Administrator portal using your credentials was denied on ${new Date().toUTCString()}.`,
+        });
+        res.status(403).json({
+          code: 'ROLE_ACCESS_DENIED',
+          error: 'Access denied. Your account is not authorised for Administrator access.',
+        });
+        return;
+      }
+
+      if (requestedRoleToggle === 'support_staff' &&
+          actualRole !== 'support_staff' && actualRole !== 'admin') {
+        await createStoredSecurityAuditLog({
+          actorUserId: user.id, actorEmail: user.email, actorRole: actualRole,
+          eventType: 'SUSPICIOUS_SUPPORT_TOGGLE_LOGIN_DENIED', severity: 'warning',
+          summary: 'Non-staff user attempted to sign in using Support Staff role toggle',
+          details: `Actual role: ${actualRole}; Device: ${devInfo.deviceName}`,
+        });
+        res.status(403).json({
+          code: 'ROLE_ACCESS_DENIED',
+          error: 'Access denied. Your account is not authorised for Support Staff access.',
+        });
+        return;
+      }
+
+      if (actualRole === 'admin') {
+        const hasTotp = Boolean(user.totpEnabled && user.totpSecret);
+        if (!mfaCodeInput) {
+          if (hasTotp) {
+            res.json({
+              requiresMfa: true, totpEnabled: true,
+              emailConfigured: isEmailTransportConfigured(), emailSent: false,
+              message: 'Enter the 6-digit code from your Authenticator app.',
+            });
+            return;
+          }
+          const mfaCode = generateNumericCode(6);
+          const expiresAt = new Date(Date.now() + 10 * 60_000).toISOString();
+          const stored = await storeLoginMfaCode({
+            uid: user.id, codeHash: hashOpaqueToken(mfaCode), expiresAt,
+          });
+          if (!stored) throw new Error('Unable to store administrator MFA code.');
+          await createFirestoreNotification({
+            userId: user.id, recipientEmail: user.email, category: 'admin_mfa',
+            subject: 'CABINETORA Administrator MFA Sign-In Verification Code',
+            bodyPreview: 'A single-use administrator MFA verification code was requested. It expires in 10 minutes.',
+            channels: ['email'],
+          });
+          const emailDelivery = await sendTransactionalEmail({
+            to: user.email,
+            subject: 'CABINETORA Administrator MFA Sign-In Verification Code',
+            text: `Your single-use CABINETORA administrator MFA verification code is:\n\n${mfaCode}\n\nThis code expires in 10 minutes.`,
+          });
           res.json({
-            requiresMfa: true,
-            totpEnabled: true,
-            emailConfigured: isEmailTransportConfigured(),
-            emailSent: false,
-            message: 'Enter the 6-digit code from your Authenticator app.',
+            requiresMfa: true, totpEnabled: false,
+            emailConfigured: emailDelivery.configured,
+            emailSent: emailDelivery.sent,
+            message: emailDelivery.sent
+              ? `A 6-digit administrator MFA verification code has been sent to ${user.email}.`
+              : 'Enter the 6-digit administrator MFA verification code.',
+            ...(IS_NON_PROD && !emailDelivery.sent ? { sandboxMfaCode: mfaCode } : {}),
           });
           return;
         }
-        const mfaCode = generateNumericCode(6);
-        user.mfaCodeHash = hashOpaqueToken(mfaCode);
-        user.mfaExpiresAt = new Date(Date.now() + 10 * 60_000).toISOString();
-        const emailDelivery = await deliverAuthEmail(store, {
-          userId: user.id,
-          recipientEmail: user.email,
-          category: 'admin_mfa',
-          subject: 'CABINETORA Administrator MFA Sign-In Verification Code',
-          bodyPreview: `Your single-use CABINETORA administrator MFA verification code is:\n\n${mfaCode}\n\nThis code expires in 10 minutes.`,
-          channels: ['email'],
-        });
-        saveStore(store);
-        res.json({
-          requiresMfa: true,
-          totpEnabled: false,
-          emailConfigured: emailDelivery.configured,
-          emailSent: emailDelivery.sent,
-          message: emailDelivery.sent
-            ? `A 6-digit administrator MFA verification code has been sent to ${user.email}.`
-            : 'Enter the 6-digit administrator MFA verification code.',
-          ...(IS_NON_PROD && !emailDelivery.sent ? { sandboxMfaCode: mfaCode } : {}),
+
+        const totpMatch = hasTotp && user.totpSecret
+          ? verifyTotpCode(user.totpSecret, mfaCodeInput) : false;
+        const emailOtpMatch = !totpMatch &&
+          await consumeStoredLoginMfaCode({
+            uid: user.id, expectedCodeHash: hashOpaqueToken(mfaCodeInput),
+            now: new Date().toISOString(),
+          });
+
+        if (!totpMatch && !emailOtpMatch) {
+          await createStoredSecurityAuditLog({
+            actorUserId: user.id, actorEmail: user.email, actorRole: actualRole,
+            eventType: 'ADMIN_MFA_FAILED', severity: 'critical',
+            summary: 'Invalid or expired MFA code submitted on Admin login',
+            details: `Device: ${devInfo.deviceName}`,
+          });
+          res.status(401).json({ error: 'Invalid or expired MFA verification code.' });
+          return;
+        }
+      }
+
+      if (!devInfo.installationId) {
+        res.status(400).json({ error: 'Device installation identifier is required.' });
+        return;
+      }
+
+      const activeDevice = await getActiveStoredDevice(user.id);
+      if (!activeDevice) {
+        if (actualRole === 'admin' && req.body?.registerDeviceIfNone) {
+          const now = new Date().toISOString();
+          const device: StoredDevice = {
+            id: `dev_${crypto.randomUUID()}`, userId: user.id,
+            installationId: devInfo.installationId, deviceName: devInfo.deviceName,
+            platformLabel: devInfo.platform, hasHardwareKey: Boolean(devInfo.publicKeyJwk),
+            hasPasskey: false, publicKeyJwk: devInfo.publicKeyJwk,
+            status: 'active', activatedAt: now, lastActiveAt: now,
+          };
+          const sessionId = `sess_${crypto.randomUUID()}`;
+          const token = signSessionToken(sessionId, user.id, actualRole);
+          const session: StoredSession = {
+            id: sessionId, userId: user.id, role: actualRole, deviceId: device.id,
+            installationId: device.installationId, tokenHash: hashOpaqueToken(token),
+            active: true, createdAt: now, lastSeenAt: now,
+            expiresAt: new Date(Date.now() + 30 * 86_400_000).toISOString(),
+          };
+          const registration = await registerStoredDevice({
+            uid: user.id, role: actualRole, device, session,
+          });
+          if (registration.status === 'device_mismatch') {
+            res.status(403).json({
+              code: 'DEVICE_MISMATCH',
+              error: 'This account is already registered to another device.',
+            });
+            return;
+          }
+          const refreshedUser = await getStoredUser(user.id);
+          if (!refreshedUser) throw new Error('User disappeared after device registration.');
+          await checkAndDispatchStoredExpiryNotifications(refreshedUser);
+          res.json({ token, user: await buildStoredPublicUser(refreshedUser) });
+          return;
+        }
+        res.status(403).json({
+          code: 'DEVICE_REGISTRATION_REQUIRED',
+          error: 'Please register this device to complete account setup.',
+          email: user.email,
         });
         return;
       }
 
-      const totpMatch =
-        hasTotp && user.totpSecret ? verifyTotpCode(user.totpSecret, mfaCodeInput) : false;
-      const expMs = user.mfaExpiresAt ? new Date(user.mfaExpiresAt).getTime() : 0;
-      const emailOtpMatch = Boolean(
-        user.mfaCodeHash &&
-          hashOpaqueToken(mfaCodeInput) === user.mfaCodeHash &&
-          Date.now() <= expMs,
-      );
-
-      if (!totpMatch && !emailOtpMatch) {
-        appendAuditLog(store, {
-          actorUserId: user.id,
-          actorEmail: user.email,
-          actorRole: actualRole,
-          eventType: 'ADMIN_MFA_FAILED',
-          severity: 'critical',
-          summary: 'Invalid or expired MFA code submitted on Admin login',
-          details: `Device: ${devInfo.deviceName}`,
+      if (activeDevice.installationId !== devInfo.installationId) {
+        const quota = await getStoredDeviceTransferQuota(
+          user.id, user.billingTimezone || 'UTC',
+        );
+        await createStoredSecurityAuditLog({
+          actorUserId: user.id, actorEmail: user.email, actorRole: actualRole,
+          eventType: 'SUSPICIOUS_SECOND_DEVICE_LOGIN_BLOCKED', severity: 'warning',
+          summary: 'Blocked login attempt from an unregistered second device',
+          details: `Active device: ${activeDevice.deviceName}; Attempted: ${devInfo.deviceName} (${devInfo.installationId})`,
         });
-        saveStore(store);
-        res.status(401).json({ error: 'Invalid or expired MFA verification code.' });
-        return;
-      }
-      if (emailOtpMatch) {
-        user.mfaCodeHash = null;
-        user.mfaExpiresAt = null;
-      }
-    }
-
-    if (!devInfo.installationId) {
-      res.status(400).json({ error: 'Device installation identifier is required.' });
-      return;
-    }
-
-    // Enforce 1-Account = 1-Registered-Device
-    const activeDevice = store.registeredDevices.find(
-      (d) => d.userId === user.id && d.status === 'active',
-    );
-    if (!activeDevice) {
-      // Prompt first-time device registration (or auto-register if registerDeviceIfNone is passed for admin bootstrap)
-      if (actualRole === 'admin' && req.body?.registerDeviceIfNone) {
-        const now = new Date().toISOString();
-        const newDev: StoredDevice = {
-          id: `dev_${crypto.randomUUID()}`,
-          userId: user.id,
-          installationId: devInfo.installationId,
-          deviceName: devInfo.deviceName,
-          platformLabel: devInfo.platform,
-          hasHardwareKey: Boolean(devInfo.publicKeyJwk),
-          hasPasskey: false,
-          publicKeyJwk: devInfo.publicKeyJwk,
-          status: 'active',
-          activatedAt: now,
-          lastActiveAt: now,
-        };
-        store.registeredDevices.push(newDev);
-        store.deviceChangeHistory.push({
-          id: `dch_${crypto.randomUUID()}`,
-          userId: user.id,
-          previousDeviceId: null,
-          previousDeviceName: 'None',
-          newDeviceId: newDev.id,
-          newDeviceName: newDev.deviceName,
-          changeDate: now,
-          billingMonthKey: getMonthKeyInTimezone(user.billingTimezone),
-          reason: 'initial_registration',
-          isFree: true,
-          feePaid: 0,
-          currency: store.pricingConfig.currency,
-          paymentReference: null,
-          adminOverrideByUserId: null,
+        await createFirestoreNotification({
+          userId: user.id, recipientEmail: user.email, category: 'security_alert',
+          subject: 'Security Alert: Unauthorised device login attempt blocked',
+          bodyPreview: `Someone attempted to sign in from "${devInfo.deviceName}" (${devInfo.platform}) on ${new Date().toUTCString()}. Your active device remains "${activeDevice.deviceName}".`,
         });
-        user.lastLoginAt = now;
-        const { token } = createSingleActiveSession(store, user, actualRole, newDev);
-        saveStore(store);
-        res.json({ token, user: buildPublicUser(store, user) });
+        const pricingSnapshot = await firestoreRefs.pricingConfig().get();
+        const pricing = pricingSnapshot.data();
+        res.status(403).json({
+          code: 'DEVICE_MISMATCH',
+          error: 'This account is already registered to another device. Please complete the device-change verification process or contact support.',
+          currentDeviceName: activeDevice.deviceName,
+          freeDeviceChangesRemaining: quota.freeDeviceChangesRemaining,
+          extraDeviceChangeFee: pricing?.extraDeviceChangeFee ?? 0,
+          currency: pricing?.currency ?? 'USD',
+        });
         return;
       }
 
-      saveStore(store);
-      res.status(403).json({
-        code: 'DEVICE_REGISTRATION_REQUIRED',
-        error: 'Please register this device to complete account setup.',
-        email: user.email,
+      const now = new Date().toISOString();
+      const sessionId = `sess_${crypto.randomUUID()}`;
+      const token = signSessionToken(sessionId, user.id, actualRole);
+      const session: StoredSession = {
+        id: sessionId, userId: user.id, role: actualRole,
+        deviceId: activeDevice.id, installationId: activeDevice.installationId,
+        tokenHash: hashOpaqueToken(token), active: true, createdAt: now,
+        lastSeenAt: now, expiresAt: new Date(Date.now() + 30 * 86_400_000).toISOString(),
+      };
+      await checkAndDispatchStoredExpiryNotifications(user);
+      await createStoredLoginSession({
+        userId: user.id, role: actualRole, deviceId: activeDevice.id,
+        installationId: activeDevice.installationId, session,
+        companyId: user.companyId ?? null,
+        audit: {
+          actorUserId: user.id, actorEmail: user.email, actorRole: actualRole,
+          eventType: 'USER_LOGIN_SUCCESS', severity: 'info',
+          summary: `Authenticated as ${actualRole} on registered device`,
+          details: `${activeDevice.deviceName} (${activeDevice.installationId})`,
+        },
       });
-      return;
+      const refreshedUser = await getStoredUser(user.id);
+      if (!refreshedUser) throw new Error('User disappeared after login.');
+      res.json({ token, user: await buildStoredPublicUser(refreshedUser) });
+    } catch (error) {
+      console.error('Firestore login failed:', error);
+      res.status(500).json({ error: 'Unable to sign in at this time. Please try again.' });
     }
+  });
 
-    if (activeDevice.installationId !== devInfo.installationId) {
-      const quota = getDeviceTransferQuotaForUser(store, user);
-      appendAuditLog(store, {
+  app.post('/api/auth/logout', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const user = await getStoredUser(req.userId!);
+      if (!user) {
+        res.status(401).json({ error: 'Account not found.' });
+        return;
+      }
+      await revokeStoredSessionWithAudit(req.sessionId!, 'user_logout', {
         actorUserId: user.id,
         actorEmail: user.email,
-        actorRole: actualRole,
-        eventType: 'SUSPICIOUS_SECOND_DEVICE_LOGIN_BLOCKED',
-        severity: 'warning',
-        summary: 'Blocked login attempt from an unregistered second device',
-        details: `Active device: ${activeDevice.deviceName}; Attempted: ${devInfo.deviceName} (${devInfo.installationId})`,
+        actorRole: req.userRole ?? user.role,
+        eventType: 'USER_LOGOUT',
+        severity: 'info',
+        summary: 'User logged out',
+        details: 'The authenticated session was revoked by the user.',
       });
-      dispatchNotification(store, {
-        userId: user.id,
-        recipientEmail: user.email,
-        category: 'security_alert',
-        subject: 'Security Alert: Unauthorised device login attempt blocked',
-        bodyPreview: `Someone attempted to sign in from "${devInfo.deviceName}" (${devInfo.platform}) on ${new Date().toUTCString()}. Your active device remains "${activeDevice.deviceName}".`,
-      });
-      saveStore(store);
-      res.status(403).json({
-        code: 'DEVICE_MISMATCH',
-        error:
-          'This account is already registered to another device. Please complete the device-change verification process or contact support.',
-        currentDeviceName: activeDevice.deviceName,
-        freeDeviceChangesRemaining: quota.freeDeviceChangesRemaining,
-        extraDeviceChangeFee: store.pricingConfig.extraDeviceChangeFee,
-        currency: store.pricingConfig.currency,
-      });
-      return;
+      res.json({ ok: true });
+    } catch (error) {
+      console.error('Firestore logout failed:', error);
+      res.status(500).json({ error: 'Unable to log out at this time. Please try again.' });
     }
-
-    const now = new Date().toISOString();
-    activeDevice.lastActiveAt = now;
-    user.lastLoginAt = now;
-    if (user.companyId) {
-      const member = store.companyMembers.find(
-        (m) => m.companyId === user.companyId && m.userId === user.id,
-      );
-      if (member) member.lastLoginAt = now;
-    }
-    checkAndDispatchExpiryNotifications(store, user);
-
-    const { token } = createSingleActiveSession(store, user, actualRole, activeDevice);
-    appendAuditLog(store, {
-      actorUserId: user.id,
-      actorEmail: user.email,
-      actorRole: actualRole,
-      eventType: 'USER_LOGIN_SUCCESS',
-      severity: 'info',
-      summary: `Authenticated as ${actualRole} on registered device`,
-      details: `${activeDevice.deviceName} (${activeDevice.installationId})`,
-    });
-    saveStore(store);
-    res.json({
-      token,
-      user: buildPublicUser(store, user),
-    });
   });
 
-  app.post('/api/auth/logout', requireAuth, (req: AuthedRequest, res) => {
-    const store = ensureStore();
-    const session = store.sessions.find((s) => s.id === req.sessionId);
-    if (session) {
-      session.active = false;
-      session.revokedReason = 'user_logout';
-      saveStore(store);
+  app.get('/api/auth/me', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const user = await getStoredUser(req.userId!);
+      if (!user) {
+        res.status(401).json({ error: 'Account not found.' });
+        return;
+      }
+      await checkAndDispatchStoredExpiryNotifications(user);
+      res.json({ user: await buildStoredPublicUser(user) });
+    } catch (error) {
+      console.error('Firestore current-user lookup failed:', error);
+      res.status(500).json({ error: 'Unable to load your account at this time. Please try again.' });
     }
-    res.json({ ok: true });
-  });
-
-  app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
-    const store = ensureStore();
-    const user = store.users.find((u) => u.id === req.userId);
-    if (!user) {
-      res.status(401).json({ error: 'Account not found.' });
-      return;
-    }
-    const notified = checkAndDispatchExpiryNotifications(store, user);
-    if (notified) saveStore(store);
-    res.json({ user: buildPublicUser(store, user) });
   });
 
   // Admin MFA email backup code request during login (when credentials match)
@@ -1561,37 +1701,56 @@ async function startServer() {
     const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
     const rateKey = `mfa_fallback:${req.ip}:${email}`;
+
     if (!checkRateLimit(rateKey, 6, 15 * 60_000)) {
       res.status(429).json({ error: 'Too many MFA code requests. Please wait a few minutes.' });
       return;
     }
-    const store = ensureStore();
-    const user = store.users.find((u) => u.email === email);
-    if (!user || getUserEffectiveRole(store, user) !== 'admin' || !verifyPassword(password, user.passwordSalt, user.passwordHash)) {
-      res.status(401).json({ error: 'Invalid administrator credentials.' });
-      return;
+
+    try {
+      const user = await getStoredUserByEmail(email);
+      const effectiveRole = user ? await getStoredUserRole(user.id, user.role) : null;
+
+      if (
+        !user ||
+        effectiveRole !== 'admin' ||
+        !verifyPassword(password, user.passwordSalt, user.passwordHash)
+      ) {
+        res.status(401).json({ error: 'Invalid administrator credentials.' });
+        return;
+      }
+
+      const code = generateNumericCode(6);
+      const expiresAt = new Date(Date.now() + 10 * 60_000).toISOString();
+
+      await storeLoginMfaCode({
+        uid: user.id,
+        codeHash: hashOpaqueToken(code),
+        expiresAt,
+      });
+
+      const emailDelivery = await deliverStoredAuthEmail({
+        userId: user.id,
+        recipientEmail: user.email,
+        category: 'admin_mfa',
+        subject: 'CABINETORA Administrator Backup MFA Code',
+        bodyPreview: `Your single-use CABINETORA administrator MFA backup code is:\n\n${code}\n\nThis code expires in 10 minutes.`,
+        channels: ['email'],
+      });
+
+      res.json({
+        ok: true,
+        emailConfigured: emailDelivery.configured,
+        emailSent: emailDelivery.sent,
+        message: emailDelivery.sent
+          ? `Backup 6-digit MFA code sent to ${user.email}.`
+          : 'Backup 6-digit MFA code generated.',
+        ...(IS_NON_PROD && !emailDelivery.sent ? { sandboxMfaCode: code } : {}),
+      });
+    } catch (error) {
+      console.error('Firestore login MFA fallback failed:', error);
+      res.status(500).json({ error: 'Unable to generate an MFA code at this time. Please try again.' });
     }
-    const code = generateNumericCode(6);
-    user.mfaCodeHash = hashOpaqueToken(code);
-    user.mfaExpiresAt = new Date(Date.now() + 10 * 60_000).toISOString();
-    const emailDelivery = await deliverAuthEmail(store, {
-      userId: user.id,
-      recipientEmail: user.email,
-      category: 'admin_mfa',
-      subject: 'CABINETORA Administrator Backup MFA Code',
-      bodyPreview: `Your single-use CABINETORA administrator MFA backup code is:\n\n${code}\n\nThis code expires in 10 minutes.`,
-      channels: ['email'],
-    });
-    saveStore(store);
-    res.json({
-      ok: true,
-      emailConfigured: emailDelivery.configured,
-      emailSent: emailDelivery.sent,
-      message: emailDelivery.sent
-        ? `Backup 6-digit MFA code sent to ${user.email}.`
-        : 'Backup 6-digit MFA code generated.',
-      ...(IS_NON_PROD && !emailDelivery.sent ? { sandboxMfaCode: code } : {}),
-    });
   });
 
   // Admin MFA step-up challenge & verify for sensitive actions
@@ -1600,46 +1759,59 @@ async function startServer() {
     requireAuth,
     requireRole('admin'),
     async (req: AuthedRequest, res) => {
-      const store = ensureStore();
-      const user = store.users.find((u) => u.id === req.userId);
-      if (!user) {
-        res.status(401).json({ error: 'Account not found.' });
-        return;
-      }
-      const hasTotp = Boolean(user.totpEnabled && user.totpSecret);
-      const forceEmail = Boolean(req.body?.forceEmail);
-      if (hasTotp && !forceEmail) {
+      try {
+        const user = await getStoredUser(req.userId!);
+        if (!user) {
+          res.status(401).json({ error: 'Account not found.' });
+          return;
+        }
+
+        const hasTotp = Boolean(user.totpEnabled && user.totpSecret);
+        const forceEmail = Boolean(req.body?.forceEmail);
+
+        if (hasTotp && !forceEmail) {
+          res.json({
+            ok: true,
+            totpEnabled: true,
+            emailConfigured: isEmailTransportConfigured(),
+            emailSent: false,
+            message: 'Enter the 6-digit code from your Authenticator app to unlock sensitive admin actions for 5 minutes.',
+          });
+          return;
+        }
+
+        const code = generateNumericCode(6);
+        const expiresAt = new Date(Date.now() + 5 * 60_000).toISOString();
+
+        await storeLoginMfaCode({
+          uid: user.id,
+          codeHash: hashOpaqueToken(code),
+          expiresAt,
+        });
+
+        const emailDelivery = await deliverStoredAuthEmail({
+          userId: user.id,
+          recipientEmail: user.email,
+          category: 'admin_mfa',
+          subject: 'CABINETORA Administrator Action MFA Confirmation Code',
+          bodyPreview: `Your sensitive-action MFA code is:\n\n${code}\n\nValid for 5 minutes.`,
+          channels: ['email'],
+        });
+
         res.json({
           ok: true,
-          totpEnabled: true,
-          emailConfigured: isEmailTransportConfigured(),
-          emailSent: false,
-          message: 'Enter the 6-digit code from your Authenticator app to unlock sensitive admin actions for 5 minutes.',
+          totpEnabled: hasTotp,
+          emailConfigured: emailDelivery.configured,
+          emailSent: emailDelivery.sent,
+          message: emailDelivery.sent
+            ? `6-digit MFA code sent to ${user.email}. Valid for 5 minutes.`
+            : 'Enter the 6-digit MFA code to authorise sensitive admin actions for 5 minutes.',
+          ...(IS_NON_PROD && !emailDelivery.sent ? { sandboxMfaCode: code } : {}),
         });
-        return;
+      } catch (error) {
+        console.error('Firestore MFA step-up request failed:', error);
+        res.status(500).json({ error: 'Unable to request MFA verification at this time. Please try again.' });
       }
-      const code = generateNumericCode(6);
-      user.mfaCodeHash = hashOpaqueToken(code);
-      user.mfaExpiresAt = new Date(Date.now() + 5 * 60_000).toISOString();
-      const emailDelivery = await deliverAuthEmail(store, {
-        userId: user.id,
-        recipientEmail: user.email,
-        category: 'admin_mfa',
-        subject: 'CABINETORA Administrator Action MFA Confirmation Code',
-        bodyPreview: `Your sensitive-action MFA code is:\n\n${code}\n\nValid for 5 minutes.`,
-        channels: ['email'],
-      });
-      saveStore(store);
-      res.json({
-        ok: true,
-        totpEnabled: hasTotp,
-        emailConfigured: emailDelivery.configured,
-        emailSent: emailDelivery.sent,
-        message: emailDelivery.sent
-          ? `6-digit MFA code sent to ${user.email}. Valid for 5 minutes.`
-          : 'Enter the 6-digit MFA code to authorise sensitive admin actions for 5 minutes.',
-        ...(IS_NON_PROD && !emailDelivery.sent ? { sandboxMfaCode: code } : {}),
-      });
     },
   );
 
@@ -1647,32 +1819,40 @@ async function startServer() {
     '/api/auth/mfa/stepup/verify',
     requireAuth,
     requireRole('admin'),
-    (req: AuthedRequest, res) => {
-      const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
-      const store = ensureStore();
-      const user = store.users.find((u) => u.id === req.userId);
-      if (!user) {
-        res.status(401).json({ error: 'Account not found.' });
-        return;
+    async (req: AuthedRequest, res) => {
+      try {
+        const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+        const user = await getStoredUser(req.userId!);
+
+        if (!user) {
+          res.status(401).json({ error: 'Account not found.' });
+          return;
+        }
+
+        const totpMatch = Boolean(
+          user.totpEnabled && user.totpSecret && verifyTotpCode(user.totpSecret, code),
+        );
+
+        let emailOtpMatch = false;
+        if (!totpMatch && code) {
+          emailOtpMatch = await consumeStoredLoginMfaCode({
+            uid: user.id,
+            expectedCodeHash: hashOpaqueToken(code),
+            now: new Date().toISOString(),
+          });
+        }
+
+        if (!totpMatch && !emailOtpMatch) {
+          res.status(401).json({ error: 'Invalid or expired MFA code.' });
+          return;
+        }
+
+        const mfaToken = signMfaStepUp(user.id, req.sessionId!);
+        res.json({ mfaToken, expiresInSeconds: 300 });
+      } catch (error) {
+        console.error('Firestore MFA step-up verification failed:', error);
+        res.status(500).json({ error: 'Unable to verify MFA code at this time. Please try again.' });
       }
-      const totpMatch = Boolean(
-        user.totpEnabled && user.totpSecret && verifyTotpCode(user.totpSecret, code),
-      );
-      const expMs = user.mfaExpiresAt ? new Date(user.mfaExpiresAt).getTime() : 0;
-      const emailOtpMatch = Boolean(
-        user.mfaCodeHash && hashOpaqueToken(code) === user.mfaCodeHash && Date.now() <= expMs,
-      );
-      if (!totpMatch && !emailOtpMatch) {
-        res.status(401).json({ error: 'Invalid or expired MFA code.' });
-        return;
-      }
-      if (emailOtpMatch) {
-        user.mfaCodeHash = null;
-        user.mfaExpiresAt = null;
-      }
-      const mfaToken = signMfaStepUp(user.id, req.sessionId!);
-      saveStore(store);
-      res.json({ mfaToken, expiresInSeconds: 300 });
     },
   );
 
@@ -1681,24 +1861,33 @@ async function startServer() {
     '/api/auth/mfa/totp/setup',
     requireAuth,
     requireRole('admin'),
-    (req: AuthedRequest, res) => {
-      const store = ensureStore();
-      const user = store.users.find((u) => u.id === req.userId);
-      if (!user) {
-        res.status(401).json({ error: 'Account not found.' });
-        return;
-      }
-      const secret = generateTotpSecret(20);
-      user.totpPendingSecret = secret;
-      saveStore(store);
-      res.json({
-        secret,
-        otpauthUrl: buildOtpAuthUri({
-          email: user.email,
+    async (req: AuthedRequest, res) => {
+      try {
+        const user = await getStoredUser(req.userId!);
+        if (!user) {
+          res.status(401).json({ error: 'Account not found.' });
+          return;
+        }
+
+        const secret = generateTotpSecret(20);
+        const stored = await setStoredTotpPendingSecret(user.id, secret);
+        if (!stored) {
+          res.status(401).json({ error: 'Account not found.' });
+          return;
+        }
+
+        res.json({
           secret,
-          issuer: 'CABINETORA Admin',
-        }),
-      });
+          otpauthUrl: buildOtpAuthUri({
+            email: user.email,
+            secret,
+            issuer: 'CABINETORA Admin',
+          }),
+        });
+      } catch (error) {
+        console.error('Firestore TOTP setup failed:', error);
+        res.status(500).json({ error: 'Unable to start Authenticator setup at this time. Please try again.' });
+      }
     },
   );
 
@@ -1706,38 +1895,55 @@ async function startServer() {
     '/api/auth/mfa/totp/enable',
     requireAuth,
     requireRole('admin'),
-    (req: AuthedRequest, res) => {
-      const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
-      const store = ensureStore();
-      const user = store.users.find((u) => u.id === req.userId);
-      if (!user || !user.totpPendingSecret) {
-        res.status(400).json({ error: 'Start Authenticator setup before verifying a code.' });
-        return;
+    async (req: AuthedRequest, res) => {
+      try {
+        const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+        const user = await getStoredUser(req.userId!);
+
+        if (!user || !user.totpPendingSecret) {
+          res.status(400).json({ error: 'Start Authenticator setup before verifying a code.' });
+          return;
+        }
+
+        if (!verifyTotpCode(user.totpPendingSecret, code)) {
+          res.status(401).json({ error: 'Invalid 6-digit Authenticator code. Check device clock and try again.' });
+          return;
+        }
+
+        const enabled = await enableStoredTotp({
+          uid: user.id,
+          audit: {
+            actorUserId: user.id,
+            actorEmail: user.email,
+            actorRole: 'admin',
+            eventType: 'ADMIN_TOTP_ENABLED',
+            severity: 'info',
+            summary: 'Administrator Authenticator App (TOTP 2FA) enabled',
+            details: 'RFC 6238 Authenticator App verification activated on admin account.',
+          },
+        });
+
+        if (!enabled) {
+          res.status(400).json({ error: 'Start Authenticator setup before verifying a code.' });
+          return;
+        }
+
+        const updatedUser = await getStoredUser(user.id);
+        if (!updatedUser) {
+          res.status(401).json({ error: 'Account not found.' });
+          return;
+        }
+
+        const mfaToken = signMfaStepUp(updatedUser.id, req.sessionId!);
+        res.json({
+          ok: true,
+          mfaToken,
+          user: await buildStoredPublicUser(updatedUser),
+        });
+      } catch (error) {
+        console.error('Firestore TOTP enable failed:', error);
+        res.status(500).json({ error: 'Unable to enable Authenticator at this time. Please try again.' });
       }
-      if (!verifyTotpCode(user.totpPendingSecret, code)) {
-        res.status(401).json({ error: 'Invalid 6-digit Authenticator code. Check device clock and try again.' });
-        return;
-      }
-      user.totpSecret = user.totpPendingSecret;
-      user.totpPendingSecret = null;
-      user.totpEnabled = true;
-      user.mfaEnabled = true;
-      const mfaToken = signMfaStepUp(user.id, req.sessionId!);
-      appendAuditLog(store, {
-        actorUserId: user.id,
-        actorEmail: user.email,
-        actorRole: 'admin',
-        eventType: 'ADMIN_TOTP_ENABLED',
-        severity: 'info',
-        summary: 'Administrator Authenticator App (TOTP 2FA) enabled',
-        details: 'RFC 6238 Authenticator App verification activated on admin account.',
-      });
-      saveStore(store);
-      res.json({
-        ok: true,
-        mfaToken,
-        user: buildPublicUser(store, user),
-      });
     },
   );
 
@@ -1746,641 +1952,1069 @@ async function startServer() {
     requireAuth,
     requireRole('admin'),
     checkMfaStepUp,
-    (req: AuthedRequest, res) => {
-      const store = ensureStore();
-      const user = store.users.find((u) => u.id === req.userId);
-      if (!user) {
-        res.status(401).json({ error: 'Account not found.' });
-        return;
+    async (req: AuthedRequest, res) => {
+      try {
+        const user = await getStoredUser(req.userId!);
+        if (!user) {
+          res.status(401).json({ error: 'Account not found.' });
+          return;
+        }
+
+        const disabled = await disableStoredTotp({
+          uid: user.id,
+          audit: {
+            actorUserId: user.id,
+            actorEmail: user.email,
+            actorRole: 'admin',
+            eventType: 'ADMIN_TOTP_DISABLED',
+            severity: 'warning',
+            summary: 'Administrator Authenticator App (TOTP 2FA) removed',
+            details: 'Account reverted to single-use Email OTP MFA.',
+          },
+        });
+
+        if (!disabled) {
+          res.status(401).json({ error: 'Account not found.' });
+          return;
+        }
+
+        const updatedUser = await getStoredUser(user.id);
+        if (!updatedUser) {
+          res.status(401).json({ error: 'Account not found.' });
+          return;
+        }
+
+        res.json({
+          ok: true,
+          user: await buildStoredPublicUser(updatedUser),
+        });
+      } catch (error) {
+        console.error('Firestore TOTP disable failed:', error);
+        res.status(500).json({ error: 'Unable to disable Authenticator at this time. Please try again.' });
       }
-      user.totpEnabled = false;
-      user.totpSecret = null;
-      user.totpPendingSecret = null;
-      user.mfaEnabled = true;
-      appendAuditLog(store, {
-        actorUserId: user.id,
-        actorEmail: user.email,
-        actorRole: 'admin',
-        eventType: 'ADMIN_TOTP_DISABLED',
-        severity: 'warning',
-        summary: 'Administrator Authenticator App (TOTP 2FA) removed',
-        details: 'Account reverted to single-use Email OTP MFA.',
-      });
-      saveStore(store);
-      res.json({
-        ok: true,
-        user: buildPublicUser(store, user),
-      });
     },
   );
 
-  // Device status & transfer endpoints (Part 2: 1 Free/Month + Paid 2nd+)
-  app.get('/api/devices/status', requireAuth, (req: AuthedRequest, res) => {
-    const store = ensureStore();
-    const user = store.users.find((u) => u.id === req.userId);
-    if (!user) {
-      res.status(401).json({ error: 'Account not found.' });
+  // Firestore device status and monthly transfer
+  app.get('/api/devices/status',requireAuth,storedBackendRoute(async(req,res)=>{
+    res.json(await storedDeviceStatus(await requireStoredAccount(req)));
+  }));
+
+  app.post('/api/devices/change/request',storedBackendRoute(async(req,res)=>{
+    const email=typeof req.body?.email==='string'?req.body.email.trim().toLowerCase():'';
+    const password=typeof req.body?.password==='string'?req.body.password:'';
+    const device=extractDeviceFromReq(req);
+    if(!email||!password||!device.installationId) throw new BackendMigrationError(400,'Email, password, and new device identifier are required.');
+    if(!checkRateLimit(`device-change:${email}:${req.ip}`,12,15*60000)) throw new BackendMigrationError(429,'Too many device change attempts. Try again later.');
+    const user=await getStoredUserByEmail(email);
+    if(!user) throw new BackendMigrationError(401,'Invalid credentials.');
+    const result=await transferStoredDevice({uid:user.id,password,device});
+    if(result.kind==='payment'){
+      const {kind,...payment}=result;
+      res.status(402).json({code:'DEVICE_CHANGE_PAYMENT_REQUIRED',
+        error:'You have already used your free device change this month. An additional device change requires payment of the device-change subscription fee.',...payment});
       return;
     }
-    const quota = getDeviceTransferQuotaForUser(store, user);
-    const devices = store.registeredDevices
-      .filter((d) => d.userId === user.id)
-      .map(sanitizeDevice);
-    const history = store.deviceChangeHistory.filter((h) => h.userId === user.id);
-    res.json({
-      activeDevice: devices.find((d) => d.status === 'active') ?? null,
-      devices,
-      history,
-      monthKey: quota.monthKey,
-      deviceChangesThisMonth: quota.totalChangesThisMonth,
-      freeDeviceChangesRemaining: quota.freeDeviceChangesRemaining,
-      extraDeviceChangeFee: store.pricingConfig.extraDeviceChangeFee,
-      currency: store.pricingConfig.currency,
-      taxPercent: store.pricingConfig.taxPercent,
-    });
-  });
-
-  app.post('/api/devices/change/request', (req, res) => {
-    const emailRaw = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-    const password = typeof req.body?.password === 'string' ? req.body.password : '';
-    const devInfo = extractDeviceFromReq(req);
-
-    if (!emailRaw || !password || !devInfo.installationId) {
-      res.status(400).json({ error: 'Email, password, and new device identifier are required.' });
-      return;
-    }
-
-    const store = ensureStore();
-    const user = store.users.find((u) => u.email === emailRaw);
-    if (!user || !verifyPassword(password, user.passwordSalt, user.passwordHash)) {
-      res.status(401).json({ error: 'Invalid credentials.' });
-      return;
-    }
-    if (!user.emailVerified || user.status !== 'active') {
-      res.status(403).json({ error: 'Account is not active or verified.' });
-      return;
-    }
-
-    const quota = getDeviceTransferQuotaForUser(store, user);
-    const oldDevice =
-      store.registeredDevices.find((d) => d.userId === user.id && d.status === 'active') ?? null;
-
-    if (oldDevice && oldDevice.installationId === devInfo.installationId) {
-      const { token } = createSingleActiveSession(store, user, getUserEffectiveRole(store, user), oldDevice);
-      saveStore(store);
-      res.json({ transferred: true, token, user: buildPublicUser(store, user) });
-      return;
-    }
-
-    // 2nd+ change in same calendar month requires payment
-    if (quota.freeDeviceChangesRemaining === 0) {
-      const fee = store.pricingConfig.extraDeviceChangeFee;
-      const tax = Math.round(fee * (store.pricingConfig.taxPercent / 100) * 100) / 100;
-      appendAuditLog(store, {
-        actorUserId: user.id,
-        actorEmail: user.email,
-        actorRole: getUserEffectiveRole(store, user),
-        eventType: 'EXTRA_DEVICE_CHANGE_FEE_REQUIRED',
-        severity: 'info',
-        summary: '2nd monthly device change gated behind payment requirement',
-        details: `Month ${quota.monthKey}; attempted device ${devInfo.deviceName}`,
-      });
-      saveStore(store);
-      res.status(402).json({
-        code: 'DEVICE_CHANGE_PAYMENT_REQUIRED',
-        error:
-          'You have already used your free device change this month. An additional device change requires payment of the device-change subscription fee.',
-        feeAmount: fee,
-        taxAmount: tax,
-        totalAmount: Math.round((fee + tax) * 100) / 100,
-        currency: store.pricingConfig.currency,
-        durationDays: store.pricingConfig.deviceChangeSubscriptionDurationDays,
-      });
-      return;
-    }
-
-    // 1st free monthly change -> atomic transfer
-    const now = new Date().toISOString();
-    if (oldDevice) {
-      oldDevice.status = 'revoked';
-      oldDevice.revokedAt = now;
-    }
-    const newDevice: StoredDevice = {
-      id: `dev_${crypto.randomUUID()}`,
-      userId: user.id,
-      installationId: devInfo.installationId,
-      deviceName: devInfo.deviceName,
-      platformLabel: devInfo.platform,
-      hasHardwareKey: Boolean(devInfo.publicKeyJwk),
-      hasPasskey: false,
-      publicKeyJwk: devInfo.publicKeyJwk,
-      status: 'active',
-      activatedAt: now,
-      lastActiveAt: now,
-    };
-    store.registeredDevices.push(newDevice);
-    store.deviceChangeHistory.push({
-      id: `dch_${crypto.randomUUID()}`,
-      userId: user.id,
-      previousDeviceId: oldDevice?.id ?? null,
-      previousDeviceName: oldDevice?.deviceName ?? 'None',
-      newDeviceId: newDevice.id,
-      newDeviceName: newDevice.deviceName,
-      changeDate: now,
-      billingMonthKey: quota.monthKey,
-      reason: 'free_monthly_change',
-      isFree: true,
-      feePaid: 0,
-      currency: store.pricingConfig.currency,
-      paymentReference: null,
-      adminOverrideByUserId: null,
-    });
-
-    const role = getUserEffectiveRole(store, user);
-    const { token } = createSingleActiveSession(store, user, role, newDevice, 'free_monthly_device_change');
-    user.lastLoginAt = now;
-
-    dispatchNotification(store, {
-      userId: user.id,
-      recipientEmail: user.email,
-      category: 'security_alert',
-      subject: 'Device registration changed (Free monthly change used)',
-      bodyPreview: `Your registered device was transferred from "${oldDevice?.deviceName ?? 'None'}" to "${newDevice.deviceName}" on ${new Date().toUTCString()}. Your 1 free monthly change for ${quota.monthKey} has been used.`,
-    });
-    appendAuditLog(store, {
-      actorUserId: user.id,
-      actorEmail: user.email,
-      actorRole: role,
-      eventType: 'FREE_MONTHLY_DEVICE_CHANGE_COMPLETED',
-      severity: 'info',
-      summary: 'Completed 1st free monthly device transfer',
-      details: `${oldDevice?.deviceName ?? 'None'} -> ${newDevice.deviceName}`,
-    });
-
-    saveStore(store);
-    res.json({
-      transferred: true,
-      token,
-      user: buildPublicUser(store, user),
-    });
-  });
+    res.json({transferred:true,token:result.token,user:result.user});
+  }));
 
   app.post('/api/devices/change/complete', (req, res) => {
-    const emailRaw = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-    const password = typeof req.body?.password === 'string' ? req.body.password : '';
-    const paymentId = typeof req.body?.paymentId === 'string' ? req.body.paymentId.trim() : '';
-    const devInfo = extractDeviceFromReq(req);
+    void (async () => {
+      const emailRaw = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+      const password = typeof req.body?.password === 'string' ? req.body.password : '';
+      const paymentId = typeof req.body?.paymentId === 'string' ? req.body.paymentId.trim() : '';
+      const devInfo = extractDeviceFromReq(req);
 
-    if (!emailRaw || !password || !paymentId || !devInfo.installationId) {
-      res.status(400).json({ error: 'Email, password, paymentId, and deviceId are required.' });
-      return;
-    }
+      if (!emailRaw || !password || !paymentId || !devInfo.installationId) {
+        res.status(400).json({ error: 'Email, password, paymentId, and deviceId are required.' });
+        return;
+      }
 
-    const store = ensureStore();
-    const user = store.users.find((u) => u.email === emailRaw);
-    if (!user || !verifyPassword(password, user.passwordSalt, user.passwordHash)) {
-      res.status(401).json({ error: 'Invalid credentials.' });
-      return;
-    }
-    const payment = store.payments.find(
-      (p) => p.id === paymentId && p.userId === user.id && p.purpose === 'device_change',
-    );
-    if (!payment || payment.status !== 'confirmed' || !payment.webhookVerified) {
-      res.status(402).json({
-        error: 'Payment confirmation is not yet verified. Your previous device remains active.',
+      const user = await getStoredUserByEmail(emailRaw);
+      if (!user || !verifyPassword(password, user.passwordSalt, user.passwordHash)) {
+        res.status(401).json({ error: 'Invalid credentials.' });
+        return;
+      }
+
+      if (!user.emailVerified || user.status !== 'active' || await getStoredUserRole(user.id,user.role) === 'admin') {
+        res.status(403).json({error:'Account is not eligible for password-only device transfer.'});
+        return;
+      }
+
+      const paymentSnapshot = await firestoreRefs.payment(paymentId).get();
+      const payment = paymentSnapshot.exists ? paymentSnapshot.data() : null;
+      if (
+        !payment ||
+        payment.userId !== user.id ||
+        payment.purpose !== 'device_change' ||
+        payment.status !== 'confirmed' ||
+        payment.webhookVerified !== true
+      ) {
+        res.status(402).json({
+          error: 'Payment confirmation is not yet verified. Your previous device remains active.',
+        });
+        return;
+      }
+
+      const deviceSnapshot = await firestoreRefs.userDevices(user.id)
+        .where('status', '==', 'active')
+        .where('installationId', '==', devInfo.installationId)
+        .limit(2)
+        .get();
+
+      if (deviceSnapshot.size !== 1) {
+        res.status(403).json({ error: 'Paid device transfer target does not match this device.' });
+        return;
+      }
+
+      const activeDevice = deviceSnapshot.docs[0].data() as StoredDevice;
+      const role = await getStoredUserRole(user.id, user.role);
+      const now = new Date().toISOString();
+      const sessionId = `sess_${crypto.randomUUID()}`;
+      const token = signSessionToken(sessionId, user.id, role);
+      const session: StoredSession = {
+        id: sessionId,
+        userId: user.id,
+        role,
+        deviceId: activeDevice.id,
+        installationId: activeDevice.installationId,
+        tokenHash: hashOpaqueToken(token),
+        active: true,
+        createdAt: now,
+        lastSeenAt: now,
+        expiresAt: new Date(Date.now() + 30 * 86_400_000).toISOString(),
+      };
+
+      await createStoredLoginSession({
+        userId: user.id,
+        role,
+        deviceId: activeDevice.id,
+        installationId: activeDevice.installationId,
+        session,
+        companyId: user.companyId,
+        revokeReason: 'paid_device_change',
+        audit: {
+          actorUserId: user.id,
+          actorEmail: user.email,
+          actorRole: role,
+          eventType: 'PAID_DEVICE_CHANGE_SESSION_CREATED',
+          severity: 'info',
+          summary: 'Created session after verified paid device transfer',
+          details: `Payment ${paymentId}; device ${activeDevice.id}.`,
+        },
       });
-      return;
-    }
 
-    const activeDevice = store.registeredDevices.find(
-      (d) =>
-        d.userId === user.id &&
-        d.status === 'active' &&
-        d.installationId === devInfo.installationId,
-    );
-    if (!activeDevice) {
-      res.status(403).json({ error: 'Paid device transfer target does not match this device.' });
-      return;
-    }
-
-    const role = getUserEffectiveRole(store, user);
-    const { token } = createSingleActiveSession(store, user, role, activeDevice, 'paid_device_change');
-    saveStore(store);
-    res.json({ transferred: true, token, user: buildPublicUser(store, user) });
+      const publicUser = await buildStoredPublicUser(user);
+      res.json({ transferred: true, token, user: publicUser });
+    })().catch((error) => {
+      console.error('Paid device completion failed:', error);
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Unable to complete the paid device transfer.' });
+      }
+    });
   });
 
   // Payment Checkout + Cryptographically Signed Webhook Verification (Part 8)
+  // Payment Checkout + Cryptographically Signed Webhook Verification (Part 8)
   app.post('/api/payments/checkout', (req, res) => {
-    const store = ensureStore();
-    let user: StoredUser | undefined;
+    void (async () => {
+      let user: StoredUser | null = null;
 
-    // Supports authenticated user OR credential-verified payer (for blocked device-change checkout)
-    const auth = req.headers.authorization;
-    if (auth?.startsWith('Bearer ')) {
-      const decoded = verifySessionToken(auth.slice(7).trim());
-      if (decoded) {
-        const sess = store.sessions.find((s) => s.id === decoded.sid && s.active);
-        if (sess) user = store.users.find((u) => u.id === decoded.uid);
+      const auth = req.headers.authorization;
+      if (auth?.startsWith('Bearer ')) {
+        const token = auth.slice(7).trim();
+        const decoded = verifySessionToken(token);
+        if (decoded) {
+          const session = await getStoredSession(decoded.sid);
+          if (
+            session &&
+            session.active &&
+            session.userId === decoded.uid &&
+            session.tokenHash === hashOpaqueToken(token)
+          ) {
+            user = await getStoredUser(decoded.uid);
+          }
+        }
       }
-    }
-    if (!user) {
-      const emailRaw = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-      const password = typeof req.body?.password === 'string' ? req.body.password : '';
-      const candidate = store.users.find((u) => u.email === emailRaw);
-      if (candidate && verifyPassword(password, candidate.passwordSalt, candidate.passwordHash)) {
-        user = candidate;
+
+      // Credential fallback is retained for users whose old device is blocked.
+      if (!user) {
+        const emailRaw = typeof req.body?.email === 'string'
+          ? req.body.email.trim().toLowerCase()
+          : '';
+        const password = typeof req.body?.password === 'string' ? req.body.password : '';
+        const candidate = emailRaw ? await getStoredUserByEmail(emailRaw) : null;
+        if (
+          candidate &&
+          verifyPassword(password, candidate.passwordSalt, candidate.passwordHash)
+        ) {
+          user = candidate;
+        }
       }
-    }
-    if (!user) {
-      res.status(401).json({ error: 'Authentication required to create payment checkout.' });
-      return;
-    }
 
-    const purpose = req.body?.purpose as
-      | 'subscription'
-      | 'company_package'
-      | 'extra_seats'
-      | 'device_change'
-      | 'renewal';
-    const provider = typeof req.body?.provider === 'string' ? req.body.provider.trim() : 'paystack_card';
-    const billingCycle: BillingCycle = req.body?.billingCycle === 'annual' ? 'annual' : 'monthly';
-    const pricing = store.pricingConfig;
-
-    let amount = 0;
-    let taxAmount = 0;
-    let totalAmount = 0;
-    let description = '';
-    const metadata: Record<string, unknown> = { billingCycle };
-
-    if (purpose === 'subscription' || purpose === 'renewal') {
-      amount =
-        billingCycle === 'annual' ? pricing.individualAnnualPrice : pricing.individualMonthlyPrice;
-      const promo = Math.max(0, Math.min(90, pricing.promoDiscountPercent || 0)) / 100;
-      amount = Math.round(amount * (1 - promo) * 100) / 100;
-      taxAmount = Math.round(amount * (pricing.taxPercent / 100) * 100) / 100;
-      totalAmount = Math.round((amount + taxAmount) * 100) / 100;
-      description = `Individual ${billingCycle === 'annual' ? 'Annual' : 'Monthly'} Subscription`;
-    } else if (purpose === 'company_package') {
-      const pkgRaw = req.body?.packageType;
-      const packageType: CompanyPackageType =
-        pkgRaw === 'pkg_10' || pkgRaw === 'pkg_10_plus' ? pkgRaw : 'pkg_5';
-      const seats = Number(req.body?.seats) || (packageType === 'pkg_10' ? 10 : 5);
-      const breakdown = calculateCompanyPricingBreakdown(pricing, packageType, seats, billingCycle);
-      amount = breakdown.finalPriceExclTax;
-      taxAmount = breakdown.taxAmount;
-      totalAmount = breakdown.finalPriceInclTax;
-      description = `Company ${packageType.toUpperCase()} (${breakdown.seatCount} seats, ${billingCycle})`;
-      metadata.packageType = packageType;
-      metadata.seatCount = breakdown.seatCount;
-      metadata.companyName =
-        typeof req.body?.companyName === 'string' && req.body.companyName.trim()
-          ? req.body.companyName.trim()
-          : user.company.organisationName;
-    } else if (purpose === 'extra_seats') {
-      if (!user.companyId) {
-        res.status(400).json({ error: 'Extra seats require an active Company account.' });
+      if (!user) {
+        res.status(401).json({ error: 'Authentication required to create payment checkout.' });
         return;
       }
-      const company = store.companies.find((c) => c.id === user.companyId);
-      if (!company) {
-        res.status(404).json({ error: 'Company account not found.' });
+
+      const allowedPurposes = [
+        'subscription',
+        'company_package',
+        'extra_seats',
+        'device_change',
+        'renewal',
+      ] as const;
+      const purpose = req.body?.purpose;
+      if (!allowedPurposes.includes(purpose)) {
+        res.status(400).json({ error: 'Invalid payment purpose.' });
         return;
       }
-      const addSeats = Math.max(1, Math.round(Number(req.body?.addSeats) || 1));
-      const newTotalSeats = Math.max(company.seatLimit + addSeats, addSeats);
-      const perSeat =
-        company.billingCycle === 'annual'
+
+      const checkoutRole = await getStoredUserRole(user.id,user.role);
+      if(!user.emailVerified || user.status !== 'active' ||
+        (purpose==='device_change' && checkoutRole==='admin') ||
+        (user.companyId && ['company_package','extra_seats','renewal'].includes(purpose) && !['company_admin','admin'].includes(checkoutRole))) {
+        res.status(403).json({error:'Account is not eligible for this checkout.'});
+        return;
+      }
+      const pricingSnapshot = await firestoreRefs.pricingConfig().get();
+      if (!pricingSnapshot.exists) {
+        res.status(503).json({ error: 'Billing configuration is not available.' });
+        return;
+      }
+      const pricing = pricingSnapshot.data() as StoreSchema['pricingConfig'];
+      const enabledPaymentMethods = Array.isArray(pricing.enabledPaymentMethods)
+        ? pricing.enabledPaymentMethods
+        : [];
+      const provider = typeof req.body?.provider === 'string' &&
+        req.body.provider.trim()
+        ? req.body.provider.trim()
+        : 'card_gateway';
+
+      if (
+        !enabledPaymentMethods.includes(provider) ||
+        !['card_gateway', 'eft_instant'].includes(provider)
+      ) {
+        res.status(400).json({ error: 'Selected payment method is not enabled.' });
+        return;
+      }
+
+      const billingCycle: BillingCycle =
+        req.body?.billingCycle === 'annual' ? 'annual' : 'monthly';
+
+      let amount = 0;
+      let taxAmount = 0;
+      let totalAmount = 0;
+      let description = '';
+      const metadata: Record<string, unknown> = { billingCycle };
+
+      if (purpose === 'subscription' || purpose === 'renewal') {
+        amount = billingCycle === 'annual'
+          ? pricing.individualAnnualPrice
+          : pricing.individualMonthlyPrice;
+        const promo = Math.max(0, Math.min(90, pricing.promoDiscountPercent || 0)) / 100;
+        amount = Math.round(amount * (1 - promo) * 100) / 100;
+        taxAmount = Math.round(amount * (pricing.taxPercent / 100) * 100) / 100;
+        totalAmount = Math.round((amount + taxAmount) * 100) / 100;
+        description = `Individual ${billingCycle === 'annual' ? 'Annual' : 'Monthly'} Subscription`;
+      } else if (purpose === 'company_package') {
+        const pkgRaw = req.body?.packageType;
+        const packageType: CompanyPackageType =
+          pkgRaw === 'pkg_10' || pkgRaw === 'pkg_10_plus' ? pkgRaw : 'pkg_5';
+        const seats = Number(req.body?.seats) || (packageType === 'pkg_10' ? 10 : 5);
+        const breakdown = calculateCompanyPricingBreakdown(
+          pricing,
+          packageType,
+          seats,
+          billingCycle,
+        );
+        if (!Number.isSafeInteger(breakdown.seatCount) || breakdown.seatCount > 400) {
+          res.status(400).json({error:'Company seat count is too large for one payment operation.'}); return;
+        }
+        amount = breakdown.finalPriceExclTax;
+        taxAmount = breakdown.taxAmount;
+        totalAmount = breakdown.finalPriceInclTax;
+        description = `Company ${packageType.toUpperCase()} (${breakdown.seatCount} seats, ${billingCycle})`;
+        metadata.packageType = packageType;
+        metadata.seatCount = breakdown.seatCount;
+        metadata.companyName =
+          typeof req.body?.companyName === 'string' && req.body.companyName.trim()
+            ? req.body.companyName.trim()
+            : user.company.organisationName;
+      } else if (purpose === 'extra_seats') {
+        if (!user.companyId) {
+          res.status(400).json({ error: 'Extra seats require an active Company account.' });
+          return;
+        }
+        const companySnapshot = await firestoreRefs.company(user.companyId).get();
+        if (!companySnapshot.exists) {
+          res.status(404).json({ error: 'Company account not found.' });
+          return;
+        }
+        const company = companySnapshot.data() as StoredCompany;
+        const addSeats = Math.max(1, Math.round(Number(req.body?.addSeats) || 1));
+        const newTotalSeats = Math.max(company.seatLimit + addSeats, addSeats);
+        if (!Number.isSafeInteger(newTotalSeats) || newTotalSeats > 400) {
+          res.status(400).json({error:'Company seat count is too large for one payment operation.'}); return;
+        }
+        const perSeat = company.billingCycle === 'annual'
           ? pricing.company10PlusPerSeatAnnualPrice
           : pricing.company10PlusPerSeatMonthlyPrice;
-      const promo = Math.max(0, Math.min(90, pricing.promoDiscountPercent || 0)) / 100;
-      amount = Math.round(perSeat * addSeats * (1 - promo) * 100) / 100;
-      taxAmount = Math.round(amount * (pricing.taxPercent / 100) * 100) / 100;
-      totalAmount = Math.round((amount + taxAmount) * 100) / 100;
-      description = `Add ${addSeats} extra company seat(s) (Total ${newTotalSeats})`;
-      metadata.companyId = company.id;
-      metadata.addSeats = addSeats;
-    } else if (purpose === 'device_change') {
-      const devInfo = extractDeviceFromReq(req);
-      if (!devInfo.installationId) {
-        res.status(400).json({ error: 'Target device installation ID is required.' });
+        const promo = Math.max(0, Math.min(90, pricing.promoDiscountPercent || 0)) / 100;
+        amount = Math.round(perSeat * addSeats * (1 - promo) * 100) / 100;
+        taxAmount = Math.round(amount * (pricing.taxPercent / 100) * 100) / 100;
+        totalAmount = Math.round((amount + taxAmount) * 100) / 100;
+        description = `Add ${addSeats} extra company seat(s) (Total ${newTotalSeats})`;
+        metadata.companyId = company.id;
+        metadata.addSeats = addSeats;
+      } else if (purpose === 'device_change') {
+        const devInfo = extractDeviceFromReq(req);
+        if (!devInfo.installationId) {
+          res.status(400).json({ error: 'Target device installation ID is required.' });
+          return;
+        }
+        amount = pricing.extraDeviceChangeFee;
+        taxAmount = Math.round(amount * (pricing.taxPercent / 100) * 100) / 100;
+        totalAmount = Math.round((amount + taxAmount) * 100) / 100;
+        description = `Additional Device Change Fee (${devInfo.deviceName})`;
+        metadata.newDevice = devInfo;
+      }
+
+      // Validate the calculated checkout values before storing a payment intent.
+      const validMoney = (value: number) =>
+        Number.isFinite(value) && value >= 0 &&
+        Math.abs(Math.round(value * 100) - value * 100) < 1e-6;
+
+      if (
+        !validMoney(amount) ||
+        !validMoney(taxAmount) ||
+        !validMoney(totalAmount) ||
+        Math.round((amount + taxAmount) * 100) !== Math.round(totalAmount * 100) ||
+        !pricing.currency ||
+        typeof pricing.currency !== 'string'
+      ) {
+        res.status(400).json({ error: 'Invalid payment amount or billing configuration.' });
         return;
       }
-      amount = pricing.extraDeviceChangeFee;
-      taxAmount = Math.round(amount * (pricing.taxPercent / 100) * 100) / 100;
-      totalAmount = Math.round((amount + taxAmount) * 100) / 100;
-      description = `Additional Device Change Fee (${devInfo.deviceName})`;
-      metadata.newDevice = devInfo;
-    } else {
-      res.status(400).json({ error: 'Invalid payment purpose.' });
-      return;
-    }
 
-    const paymentId = `pay_${crypto.randomUUID()}`;
-    const payment: (typeof store.payments)[number] = {
-      id: paymentId,
-      ownerType:
-        purpose === 'company_package' || purpose === 'extra_seats' ? 'company' : 'individual',
-      ownerId: user.companyId ?? user.id,
-      userId: user.id,
-      purpose,
-      provider,
-      amount,
-      taxAmount,
-      totalAmount,
-      currency: pricing.currency,
-      status: 'pending',
-      providerTxId: `tx_${crypto.randomUUID().slice(0, 12)}`,
-      webhookVerified: false,
-      description,
-      createdAt: new Date().toISOString(),
-      confirmedAt: null,
-      metadata,
-    };
+      const paymentId = `pay_${crypto.randomUUID()}`;
+      const payment = {
+        id: paymentId,
+        ownerType: purpose === 'company_package' || purpose === 'extra_seats'
+          ? 'company' as const
+          : 'individual' as const,
+        ownerId: user.companyId ?? user.id,
+        userId: user.id,
+        purpose,
+        provider,
+        amount,
+        taxAmount,
+        totalAmount,
+        currency: pricing.currency,
+        status: 'pending' as const,
+        providerTxId: `tx_${crypto.randomUUID().slice(0, 12)}`,
+        webhookVerified: false,
+        description,
+        createdAt: new Date().toISOString(),
+        confirmedAt: null,
+        metadata,
+      };
 
-    store.payments.unshift(payment);
-    saveStore(store);
-
-    const { metadata: _m, ...publicPayment } = payment;
-    res.status(201).json({
-      payment: publicPayment,
-      webhookUrl: '/api/payments/webhook',
+      await firestoreRefs.payment(paymentId).create(payment);
+      const { metadata: _metadata, ...publicPayment } = payment;
+      res.status(201).json({
+        payment: publicPayment,
+        webhookUrl: '/api/payments/webhook',
+      });
+    })().catch((error) => {
+      console.error('Payment checkout failed:', error);
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Unable to create payment checkout.' });
+      }
     });
   });
 
   // Verified Payment Webhook Endpoint (HMAC-SHA256)
   app.post('/api/payments/webhook', (req: AuthedRequest, res) => {
-    const sigHeader =
-      typeof req.headers['x-webhook-signature'] === 'string'
-        ? req.headers['x-webhook-signature'].trim()
-        : '';
-    const rawBody = req.rawBody ?? JSON.stringify(req.body ?? {});
-    if (!verifyWebhookSignature(rawBody, sigHeader)) {
-      const store = ensureStore();
-      appendAuditLog(store, {
-        actorUserId: null,
-        actorEmail: 'payment_webhook',
-        actorRole: 'system',
-        eventType: 'PAYMENT_WEBHOOK_INVALID_SIGNATURE',
-        severity: 'critical',
-        summary: 'Rejected payment webhook with invalid cryptographic signature',
-        details: `Payment ID: ${String(req.body?.paymentId ?? 'unknown')}`,
-      });
-      saveStore(store);
-      res.status(401).json({ error: 'Invalid payment webhook signature.' });
-      return;
-    }
+    void (async () => {
+      const sigHeader =
+        typeof req.headers['x-webhook-signature'] === 'string'
+          ? req.headers['x-webhook-signature'].trim()
+          : '';
+      const rawBody = req.rawBody ?? '';
 
-    const paymentId = typeof req.body?.paymentId === 'string' ? req.body.paymentId : '';
-    const eventStatus = req.body?.status === 'failed' ? 'failed' : 'confirmed';
-    const providerTxId =
-      typeof req.body?.providerTxId === 'string' ? req.body.providerTxId : undefined;
+      if (!verifyWebhookSignature(rawBody, sigHeader)) {
+        await firestoreRefs.securityAuditLogs().add({
+          id: `audit_${crypto.randomUUID()}`,
+          timestamp: new Date().toISOString(),
+          actorUserId: null,
+          actorEmail: 'payment_webhook',
+          actorRole: 'system',
+          eventType: 'PAYMENT_WEBHOOK_INVALID_SIGNATURE',
+          severity: 'critical',
+          summary: 'Rejected payment webhook with invalid cryptographic signature',
+          details: `Payment ID: ${String(req.body?.paymentId ?? 'unknown')}`,
+        });
+        res.status(401).json({ error: 'Invalid payment webhook signature.' });
+        return;
+      }
 
-    const store = ensureStore();
-    const payment = store.payments.find((p) => p.id === paymentId);
-    if (!payment) {
-      res.status(404).json({ error: 'Payment intent not found.' });
-      return;
-    }
+      const paymentId =
+        typeof req.body?.paymentId === 'string' ? req.body.paymentId.trim() : '';
+      if (!paymentId) {
+        res.status(400).json({ error: 'Payment ID is required.' });
+        return;
+      }
 
-    const user = store.users.find((u) => u.id === payment.userId);
-    if (!user) {
-      res.status(404).json({ error: 'Payment owner account not found.' });
-      return;
-    }
+      if (req.body?.status !== 'failed' && req.body?.status !== 'confirmed') {
+        res.status(400).json({ error: 'Invalid payment webhook status.' });
+        return;
+      }
 
-    if (payment.status === 'confirmed' && payment.webhookVerified) {
-      res.json({ ok: true, idempotent: true, paymentStatus: payment.status });
-      return;
-    }
+      const eventStatus = req.body.status;
+      const providerTxId =
+        typeof req.body?.providerTxId === 'string' ? req.body.providerTxId : undefined;
 
-    if (eventStatus === 'failed') {
-      payment.status = 'failed';
-      payment.webhookVerified = true;
-      dispatchNotification(store, {
-        userId: user.id,
-        recipientEmail: user.email,
-        category: 'payment_failed',
-        subject: 'Payment unsuccessful — No changes applied',
-        bodyPreview: `Payment for "${payment.description}" (${payment.currency} ${payment.totalAmount.toFixed(2)}) failed. Existing devices and licences remain unchanged.`,
-      });
-      appendAuditLog(store, {
-        actorUserId: user.id,
-        actorEmail: user.email,
-        actorRole: getUserEffectiveRole(store, user),
-        eventType: 'PAYMENT_FAILED_VERIFIED',
-        severity: 'warning',
-        summary: `Verified payment failure for ${payment.purpose}`,
-        details: `${payment.description}; existing entitlements untouched.`,
-      });
-      saveStore(store);
-      res.json({ ok: true, paymentStatus: 'failed' });
-      return;
-    }
+      const result = await runFirestoreTransaction(async (transaction) => {
+        const paymentRef = firestoreRefs.payment(paymentId);
+        const paymentSnapshot = await transaction.get(paymentRef);
 
-    // Payment CONFIRMED -> create paid invoice & activate exact entitlement
-    const now = new Date();
-    const nowIso = now.toISOString();
-    payment.status = 'confirmed';
-    payment.webhookVerified = true;
-    payment.confirmedAt = nowIso;
-    if (providerTxId) payment.providerTxId = providerTxId;
+        if (!paymentSnapshot.exists) {
+          return { kind: 'missing_payment' as const };
+        }
 
-    const invoiceNumber = generateInvoiceNumber(store);
-    const invoice = {
-      id: `inv_${crypto.randomUUID()}`,
-      invoiceNumber,
-      paymentId: payment.id,
-      recipientName: user.company.organisationName || user.fullName,
-      recipientEmail: user.email,
-      description: payment.description,
-      subtotal: payment.amount,
-      taxAmount: payment.taxAmount,
-      totalAmount: payment.totalAmount,
-      currency: payment.currency,
-      status: 'paid' as const,
-      issuedAt: nowIso,
-    };
-    store.invoices.unshift(invoice);
+        const payment = paymentSnapshot.data() as any;
+        const userId = String(payment.userId ?? '');
+        if (!userId) {
+          return { kind: 'missing_user' as const };
+        }
 
-    const cycle: BillingCycle = payment.metadata?.billingCycle === 'annual' ? 'annual' : 'monthly';
-    const nextExpiry = new Date(now);
-    if (cycle === 'annual') nextExpiry.setFullYear(nextExpiry.getFullYear() + 1);
-    else nextExpiry.setMonth(nextExpiry.getMonth() + 1);
+        const userRef = firestoreRefs.user(userId);
+        const privateUserRef = firestoreRefs.userPrivateInfo(userId);
+        const roleRef = firestoreRefs.userRole(userId);
 
-    if (payment.purpose === 'subscription' || payment.purpose === 'renewal') {
-      user.subscription = {
-        plan: cycle,
-        status: 'active',
-        renewedAt: nowIso,
-        expiresAt: nextExpiry.toISOString(),
-        lastExpiryNoticeFor: null,
-      };
-    } else if (payment.purpose === 'company_package') {
-      const pkgType: CompanyPackageType =
-        (payment.metadata?.packageType as CompanyPackageType) || 'pkg_5';
-      const seatCount = Number(payment.metadata?.seatCount) || (pkgType === 'pkg_10' ? 10 : 5);
-      const cmpName =
-        typeof payment.metadata?.companyName === 'string' && payment.metadata.companyName
-          ? payment.metadata.companyName
-          : user.company.organisationName || `${user.fullName}'s Team`;
+        const [publicUserSnapshot, privateUserSnapshot, roleSnapshot] = await Promise.all([
+          transaction.get(userRef),
+          transaction.get(privateUserRef),
+          transaction.get(roleRef),
+        ]);
 
-      user.accountType = 'company';
-      user.role = 'company_admin';
-      const roleRow = store.userRoles.find((r) => r.userId === user.id);
-      if (roleRow) roleRow.role = 'company_admin';
+        if (!publicUserSnapshot.exists || !privateUserSnapshot.exists) {
+          return { kind: 'missing_user' as const };
+        }
 
-      let company = user.companyId
-        ? store.companies.find((c) => c.id === user.companyId)
-        : undefined;
-      if (!company) {
-        company = {
-          id: `cmp_${crypto.randomUUID()}`,
-          name: cmpName,
-          ownerUserId: user.id,
-          packageType: pkgType,
-          seatLimit: seatCount,
-          billingCycle: cycle,
-          subscription: {
+        const user = {
+          ...publicUserSnapshot.data(),
+          ...privateUserSnapshot.data(),
+        } as StoredUser;
+
+        const allowedPurposes = [
+          'subscription',
+          'company_package',
+          'extra_seats',
+          'device_change',
+          'renewal',
+        ];
+        const expectedOwnerType =
+          payment.purpose === 'company_package' || payment.purpose === 'extra_seats'
+            ? 'company'
+            : 'individual';
+        const validMoney = (value: unknown) =>
+          typeof value === 'number' &&
+          Number.isFinite(value) &&
+          value >= 0 &&
+          Math.abs(value * 100 - Math.round(value * 100)) < 1e-7;
+        const metadata =
+          payment.metadata && typeof payment.metadata === 'object' &&
+          !Array.isArray(payment.metadata)
+            ? payment.metadata as Record<string, unknown>
+            : {};
+
+        const validBasePayment =
+          payment.id === paymentId &&
+          payment.userId === user.id &&
+          typeof payment.ownerId === 'string' &&
+          payment.ownerId === (user.companyId || user.id) &&
+          payment.ownerType === expectedOwnerType &&
+          allowedPurposes.includes(payment.purpose) &&
+          ['card_gateway', 'eft_instant'].includes(payment.provider) &&
+          validMoney(payment.amount) &&
+          validMoney(payment.taxAmount) &&
+          validMoney(payment.totalAmount) &&
+          Math.round((payment.amount + payment.taxAmount) * 100) ===
+            Math.round(payment.totalAmount * 100) &&
+          typeof payment.currency === 'string' &&
+          /^[A-Z]{3}$/.test(payment.currency) &&
+          typeof payment.description === 'string' &&
+          payment.description.trim().length > 0 &&
+          typeof payment.createdAt === 'string' &&
+          typeof payment.webhookVerified === 'boolean' &&
+          ['pending', 'confirmed', 'failed'].includes(payment.status);
+
+        const validPurposeMetadata =
+          ['monthly', 'annual'].includes(metadata.billingCycle as string) &&
+          (payment.purpose === 'company_package'
+            ? (
+                (metadata.packageType === 'pkg_5' && metadata.seatCount === 5) ||
+                (metadata.packageType === 'pkg_10' && metadata.seatCount === 10) ||
+                (metadata.packageType === 'pkg_10_plus' &&
+                  Number.isInteger(metadata.seatCount) &&
+                  Number(metadata.seatCount) >= 10)
+              )
+            : true) &&
+          (payment.purpose === 'extra_seats'
+            ? typeof metadata.companyId === 'string' &&
+              metadata.companyId === user.companyId &&
+              Number.isInteger(metadata.addSeats) &&
+              Number(metadata.addSeats) >= 1
+            : true) &&
+          (payment.purpose === 'device_change'
+            ? typeof metadata.newDevice === 'object' &&
+              metadata.newDevice !== null &&
+              typeof (metadata.newDevice as Record<string, unknown>).installationId === 'string' &&
+              Boolean(((metadata.newDevice as Record<string, unknown>).installationId as string).trim())
+            : true);
+
+        if (!validBasePayment || !validPurposeMetadata) {
+          return {
+            kind: 'invalid_payment' as const,
+            message: 'The stored payment record failed integrity validation.',
+          };
+        }
+
+        if (payment.status !== 'pending' &&
+            !(payment.status === eventStatus && payment.webhookVerified === true)) {
+          return {
+            kind: 'invalid_payment' as const,
+            message: 'The payment is no longer pending and cannot be changed by this webhook.',
+          };
+        }
+
+        if (
+          payment.status === eventStatus &&
+          payment.webhookVerified === true
+        ) {
+          return {
+            kind: 'idempotent' as const,
+            paymentStatus: payment.status,
+          };
+        }
+
+        const now = new Date();
+        const nowIso = now.toISOString();
+        const effectiveRole = roleSnapshot.exists
+          ? (roleSnapshot.get('role') as UserRole)
+          : user.role;
+
+        const notificationRef = firestoreRefs.userNotifications(user.id);
+        const auditCollection = firestoreRefs.securityAuditLogs();
+
+        const addNotification = (
+          category: string,
+          subject: string,
+          bodyPreview: string,
+        ) => {
+          const notificationId = `ntf_${crypto.randomUUID()}`;
+          transaction.set(notificationRef.doc(notificationId), {
+            id: notificationId,
+            userId: user.id,
+            recipientEmail: user.email,
+            channel: 'in_app',
+            category,
+            subject,
+            bodyPreview,
+            read: false,
+            createdAt: nowIso,
+          });
+        };
+
+        const addAudit = (
+          eventType: string,
+          severity: 'info' | 'warning' | 'critical',
+          summary: string,
+          details: string,
+        ) => {
+          const auditId = `audit_${crypto.randomUUID()}`;
+          transaction.set(auditCollection.doc(auditId), {
+            id: auditId,
+            timestamp: nowIso,
+            actorUserId: user.id,
+            actorEmail: user.email,
+            actorRole: effectiveRole,
+            eventType,
+            severity,
+            summary,
+            details,
+          });
+        };
+
+        if (eventStatus === 'failed') {
+          transaction.update(paymentRef, {
+            status: 'failed',
+            webhookVerified: true,
+          });
+
+          addNotification(
+            'payment_failed',
+            'Payment unsuccessful — No changes applied',
+            `Payment for "${payment.description}" (${payment.currency} ${Number(payment.totalAmount).toFixed(2)}) failed. Existing devices and licences remain unchanged.`,
+          );
+          addAudit(
+            'PAYMENT_FAILED_VERIFIED',
+            'warning',
+            `Verified payment failure for ${payment.purpose}`,
+            `${payment.description}; existing entitlements untouched.`,
+          );
+
+          return { kind: 'failed' as const };
+        }
+
+        // Read every purpose-specific document before allocating the invoice counter
+        // or performing any transaction writes.
+        let companyId = '';
+        let companyRef: FirebaseFirestore.DocumentReference | null = null;
+        let companySnapshot: FirebaseFirestore.DocumentSnapshot | null = null;
+        let memberSnapshots: FirebaseFirestore.QuerySnapshot | null = null;
+        let licenceSnapshots: FirebaseFirestore.QuerySnapshot | null = null;
+        let activeDeviceSnapshots: FirebaseFirestore.QuerySnapshot | null = null;
+        let activeSessionSnapshots: FirebaseFirestore.QuerySnapshot | null = null;
+
+        if (payment.purpose === 'company_package') {
+          companyId = user.companyId || `cmp_${crypto.randomUUID()}`;
+          companyRef = firestoreRefs.company(companyId);
+          companySnapshot = await transaction.get(companyRef);
+
+          if (companySnapshot.exists) {
+            memberSnapshots = await transaction.get(
+              firestoreRefs.companyMembers(companyId),
+            );
+          }
+          licenceSnapshots = await transaction.get(
+            firestoreRefs.companyLicences(companyId),
+          );
+        } else if (payment.purpose === 'extra_seats') {
+          companyId = String(payment.metadata?.companyId ?? user.companyId ?? '');
+          if (companyId) {
+            companyRef = firestoreRefs.company(companyId);
+            companySnapshot = await transaction.get(companyRef);
+            licenceSnapshots = await transaction.get(
+              firestoreRefs.companyLicences(companyId),
+            );
+          }
+        } else if (payment.purpose === 'device_change') {
+          activeDeviceSnapshots = await transaction.get(
+            firestoreRefs.userDevices(user.id)
+              .where('status', '==', 'active'),
+          );
+          activeSessionSnapshots = await transaction.get(
+            firestoreRefs.sessions()
+              .where('userId', '==', user.id)
+              .where('active', '==', true),
+          );
+        }
+
+        // Do not confirm a payment when its purchased entitlement cannot
+        // be provisioned. Returning here keeps the transaction write-free.
+        if (
+          payment.purpose === 'extra_seats' &&
+          (!companyId || !companySnapshot?.exists || !licenceSnapshots)
+        ) {
+          return {
+            kind: 'invalid_entitlement' as const,
+            message: 'The company account for this extra-seat payment no longer exists.',
+          };
+        }
+
+        if (payment.purpose === 'device_change') {
+          const targetDevice = payment.metadata?.newDevice as
+            | { installationId?: unknown }
+            | undefined;
+
+          if (
+            !targetDevice ||
+            typeof targetDevice.installationId !== 'string' ||
+            !targetDevice.installationId.trim()
+          ) {
+            return {
+              kind: 'invalid_entitlement' as const,
+              message: 'The target device installation ID is missing from this payment.',
+            };
+          }
+        }
+
+        // This helper reads and writes the counter. All other transaction reads
+        // are deliberately complete before it is called.
+        const invoiceYear = now.getFullYear();
+        const invoiceSequence = await nextSequenceNumberInTransaction(
+          transaction,
+          `invoice-${invoiceYear}`,
+        );
+        const invoiceNumber =
+          `INV-${invoiceYear}-${String(invoiceSequence).padStart(5, '0')}`;
+
+        const invoiceId = `inv_${crypto.randomUUID()}`;
+        const invoice = {
+          id: invoiceId,
+          invoiceNumber,
+          paymentId: payment.id,
+          recipientName: user.company.organisationName || user.fullName,
+          recipientEmail: user.email,
+          description: payment.description,
+          subtotal: payment.amount,
+          taxAmount: payment.taxAmount,
+          totalAmount: payment.totalAmount,
+          currency: payment.currency,
+          status: 'paid' as const,
+          issuedAt: nowIso,
+        };
+
+        const cycle: BillingCycle =
+          payment.metadata?.billingCycle === 'annual' ? 'annual' : 'monthly';
+        const nextExpiry = new Date(now);
+        if (cycle === 'annual') {
+          nextExpiry.setFullYear(nextExpiry.getFullYear() + 1);
+        } else {
+          nextExpiry.setMonth(nextExpiry.getMonth() + 1);
+        }
+
+        if (payment.purpose === 'subscription' || payment.purpose === 'renewal') {
+          user.subscription = {
             plan: cycle,
             status: 'active',
             renewedAt: nowIso,
             expiresAt: nextExpiry.toISOString(),
-          },
-          createdAt: nowIso,
-        };
-        store.companies.push(company);
-        user.companyId = company.id;
-        store.companyMembers.push({
-          id: `mem_${crypto.randomUUID()}`,
-          companyId: company.id,
-          userId: user.id,
-          email: user.email,
-          fullName: user.fullName,
-          companyRole: 'company_admin',
-          status: 'active',
-          inviteTokenHash: null,
-          invitedAt: nowIso,
-          joinedAt: nowIso,
-          revokedAt: null,
-          lastLoginAt: user.lastLoginAt,
-        });
-      } else {
-        company.packageType = pkgType;
-        company.billingCycle = cycle;
-        company.subscription = {
-          plan: cycle,
-          status: 'active',
-          renewedAt: nowIso,
-          expiresAt: nextExpiry.toISOString(),
-        };
-      }
-      syncCompanySeatsAndLicences(store, company, seatCount);
-      // Ensure Seat #1 is assigned to the Company Admin
-      const seat1 = store.companyLicences.find(
-        (l) => l.companyId === company!.id && l.seatNumber === 1,
-      );
-      const adminMember = store.companyMembers.find(
-        (m) => m.companyId === company!.id && m.userId === user.id,
-      );
-      if (seat1) {
-        seat1.status = 'assigned';
-        seat1.assignedUserId = user.id;
-        seat1.assignedMemberId = adminMember?.id ?? null;
-        seat1.assignedAt = seat1.assignedAt || nowIso;
-      }
-    } else if (payment.purpose === 'extra_seats') {
-      const companyId = String(payment.metadata?.companyId ?? user.companyId ?? '');
-      const company = store.companies.find((c) => c.id === companyId);
-      const addSeats = Math.max(1, Number(payment.metadata?.addSeats) || 1);
-      if (company) {
-        if (company.seatLimit + addSeats > 10) {
-          company.packageType = 'pkg_10_plus';
-        }
-        syncCompanySeatsAndLicences(store, company, company.seatLimit + addSeats);
-      }
-    } else if (payment.purpose === 'device_change') {
-      const nd = payment.metadata?.newDevice as
-        | { installationId: string; deviceName: string; platform: string; publicKeyJwk?: JsonWebKey | null }
-        | undefined;
-      if (nd?.installationId) {
-        const oldDev =
-          store.registeredDevices.find((d) => d.userId === user.id && d.status === 'active') ?? null;
-        if (oldDev) {
-          oldDev.status = 'revoked';
-          oldDev.revokedAt = nowIso;
-        }
-        for (const s of store.sessions) {
-          if (s.userId === user.id && s.active) {
-            s.active = false;
-            s.revokedReason = 'paid_device_change';
+            lastExpiryNoticeFor: null,
+          };
+        } else if (payment.purpose === 'company_package') {
+          const pkgType: CompanyPackageType =
+            (payment.metadata?.packageType as CompanyPackageType) || 'pkg_5';
+          const seatCount =
+            Number(payment.metadata?.seatCount) || (pkgType === 'pkg_10' ? 10 : 5);
+          const companyName =
+            typeof payment.metadata?.companyName === 'string' &&
+            payment.metadata.companyName
+              ? payment.metadata.companyName
+              : user.company.organisationName || `${user.fullName}'s Team`;
+
+          user.accountType = 'company';
+          user.role = 'company_admin';
+          user.companyId = companyId;
+
+          if (roleSnapshot.exists) {
+            transaction.set(roleRef, { role: 'company_admin' }, { merge: true });
+          }
+
+          const company = companySnapshot?.exists
+            ? (companySnapshot.data() as StoredCompany)
+            : {
+                id: companyId,
+                name: companyName,
+                ownerUserId: user.id,
+                packageType: pkgType,
+                seatLimit: seatCount,
+                billingCycle: cycle,
+                subscription: {
+                  plan: cycle,
+                  status: 'active',
+                  renewedAt: nowIso,
+                  expiresAt: nextExpiry.toISOString(),
+                },
+                createdAt: nowIso,
+              };
+
+          company.packageType = pkgType;
+          company.seatLimit = seatCount;
+          company.billingCycle = cycle;
+          company.subscription = {
+            plan: cycle,
+            status: 'active',
+            renewedAt: nowIso,
+            expiresAt: nextExpiry.toISOString(),
+          };
+          transaction.set(companyRef!, company);
+
+          const existingMembers = memberSnapshots?.docs ?? [];
+          let adminMember = existingMembers
+            .map((doc) => doc.data() as StoredCompanyMember)
+            .find((member) => member.userId === user.id);
+
+          if (!adminMember) {
+            const memberId = `mem_${crypto.randomUUID()}`;
+            adminMember = {
+              id: memberId,
+              companyId,
+              userId: user.id,
+              email: user.email,
+              fullName: user.fullName,
+              companyRole: 'company_admin',
+              status: 'active',
+              inviteTokenHash: null,
+              invitedAt: nowIso,
+              joinedAt: nowIso,
+              revokedAt: null,
+              lastLoginAt: user.lastLoginAt,
+            };
+            transaction.set(
+              firestoreRefs.companyMember(companyId, memberId),
+              adminMember,
+            );
+          }
+
+          const existingLicences = licenceSnapshots?.docs ?? [];
+          const licencesBySeat = new Map(
+            existingLicences.map((doc) => [
+              Number(doc.get('seatNumber')),
+              { ref: doc.ref, data: doc.data() as StoredCompanyLicence },
+            ]),
+          );
+
+          for (let seatNumber = 1; seatNumber <= seatCount; seatNumber += 1) {
+            const existing = licencesBySeat.get(seatNumber);
+            if (seatNumber === 1) {
+              const seatOne = existing?.data ?? {
+                id: `lic_${crypto.randomUUID()}`,
+                companyId,
+                seatNumber: 1,
+                assignedMemberId: null,
+                assignedUserId: null,
+                status: 'available' as const,
+                assignedAt: null,
+              };
+              seatOne.status = 'assigned';
+              seatOne.assignedUserId = user.id;
+              seatOne.assignedMemberId = adminMember.id;
+              seatOne.assignedAt = seatOne.assignedAt || nowIso;
+              transaction.set(
+                existing?.ref ?? firestoreRefs.companyLicence(companyId, seatOne.id),
+                seatOne,
+              );
+            } else if (!existing) {
+              const licenceId = `lic_${crypto.randomUUID()}`;
+              transaction.set(
+                firestoreRefs.companyLicence(companyId, licenceId),
+                {
+                  id: licenceId,
+                  companyId,
+                  seatNumber,
+                  assignedMemberId: null,
+                  assignedUserId: null,
+                  status: 'available',
+                  assignedAt: null,
+                } satisfies StoredCompanyLicence,
+              );
+            }
+          }
+        } else if (payment.purpose === 'extra_seats') {
+          const company = companySnapshot?.exists
+            ? (companySnapshot.data() as StoredCompany)
+            : null;
+          if (company && companyRef && licenceSnapshots) {
+            const addSeats = Math.max(1, Number(payment.metadata?.addSeats) || 1);
+            const newSeatLimit = company.seatLimit + addSeats;
+            if (newSeatLimit > 10) company.packageType = 'pkg_10_plus';
+            company.seatLimit = newSeatLimit;
+            transaction.set(companyRef, company);
+
+            const existingSeatNumbers = new Set(
+              licenceSnapshots.docs.map((doc) => Number(doc.get('seatNumber'))),
+            );
+            for (
+              let seatNumber = 1;
+              seatNumber <= newSeatLimit;
+              seatNumber += 1
+            ) {
+              if (existingSeatNumbers.has(seatNumber)) continue;
+              const licenceId = `lic_${crypto.randomUUID()}`;
+              transaction.set(
+                firestoreRefs.companyLicence(companyId, licenceId),
+                {
+                  id: licenceId,
+                  companyId,
+                  seatNumber,
+                  assignedMemberId: null,
+                  assignedUserId: null,
+                  status: 'available',
+                  assignedAt: null,
+                } satisfies StoredCompanyLicence,
+              );
+            }
+          }
+        } else if (payment.purpose === 'device_change') {
+          const newDeviceInfo = payment.metadata?.newDevice as
+            | {
+                installationId: string;
+                deviceName?: string;
+                platform?: string;
+                publicKeyJwk?: JsonWebKey | null;
+              }
+            | undefined;
+
+          if (newDeviceInfo?.installationId) {
+            const oldDeviceSnapshot = activeDeviceSnapshots?.docs[0] ?? null;
+            const oldDevice = oldDeviceSnapshot
+              ? (oldDeviceSnapshot.data() as StoredDevice)
+              : null;
+
+            // Revoke every active device to restore the one-device invariant,
+            // including any duplicate active records from earlier sessions.
+            for (const deviceDoc of activeDeviceSnapshots?.docs ?? []) {
+              transaction.update(deviceDoc.ref, {
+                status: 'revoked',
+                revokedAt: nowIso,
+                revokedReason: 'paid_device_change',
+              });
+            }
+
+            for (const sessionDoc of activeSessionSnapshots?.docs ?? []) {
+              transaction.update(sessionDoc.ref, {
+                active: false,
+                revokedReason: 'paid_device_change',
+              });
+            }
+
+            const newDeviceId = `dev_${crypto.randomUUID()}`;
+            const newDevice: StoredDevice = {
+              id: newDeviceId,
+              userId: user.id,
+              installationId: newDeviceInfo.installationId,
+              deviceName: newDeviceInfo.deviceName || 'Authorised Device',
+              platformLabel: newDeviceInfo.platform || 'web',
+              hasHardwareKey: Boolean(newDeviceInfo.publicKeyJwk),
+              hasPasskey: false,
+              publicKeyJwk: newDeviceInfo.publicKeyJwk ?? null,
+              status: 'active',
+              activatedAt: nowIso,
+              lastActiveAt: nowIso,
+            };
+
+            transaction.set(
+              firestoreRefs.userDevice(user.id, newDeviceId),
+              newDevice,
+            );
+
+            const historyId = `dch_${crypto.randomUUID()}`;
+            const history: DeviceChangeRecord = {
+              id: historyId,
+              userId: user.id,
+              previousDeviceId: oldDevice?.id ?? null,
+              previousDeviceName: oldDevice?.deviceName ?? 'None',
+              newDeviceId,
+              newDeviceName: newDevice.deviceName,
+              changeDate: nowIso,
+              billingMonthKey: getMonthKeyInTimezone(user.billingTimezone),
+              reason: 'paid_change',
+              isFree: false,
+              feePaid: payment.totalAmount,
+              currency: payment.currency,
+              paymentReference: invoiceNumber,
+              adminOverrideByUserId: null,
+            };
+            transaction.set(
+              firestoreRefs.deviceChangeHistory().doc(historyId),
+              history,
+            );
+
+            addNotification(
+              'security_alert',
+              'Paid device transfer completed',
+              `Your registered device has been changed to "${newDevice.deviceName}" following confirmed payment (${invoiceNumber}).`,
+            );
           }
         }
-        const newDev: StoredDevice = {
-          id: `dev_${crypto.randomUUID()}`,
-          userId: user.id,
-          installationId: nd.installationId,
-          deviceName: nd.deviceName || 'Authorised Device',
-          platformLabel: nd.platform || 'web',
-          hasHardwareKey: Boolean(nd.publicKeyJwk),
-          hasPasskey: false,
-          publicKeyJwk: nd.publicKeyJwk ?? null,
-          status: 'active',
-          activatedAt: nowIso,
-          lastActiveAt: nowIso,
+
+        const updatedPayment = {
+          status: 'confirmed',
+          webhookVerified: true,
+          confirmedAt: nowIso,
+          ...(providerTxId ? { providerTxId } : {}),
         };
-        store.registeredDevices.push(newDev);
-        store.deviceChangeHistory.push({
-          id: `dch_${crypto.randomUUID()}`,
-          userId: user.id,
-          previousDeviceId: oldDev?.id ?? null,
-          previousDeviceName: oldDev?.deviceName ?? 'None',
-          newDeviceId: newDev.id,
-          newDeviceName: newDev.deviceName,
-          changeDate: nowIso,
-          billingMonthKey: getMonthKeyInTimezone(user.billingTimezone),
-          reason: 'paid_change',
-          isFree: false,
-          feePaid: payment.totalAmount,
-          currency: payment.currency,
-          paymentReference: invoiceNumber,
-          adminOverrideByUserId: null,
-        });
-        dispatchNotification(store, {
-          userId: user.id,
-          recipientEmail: user.email,
-          category: 'security_alert',
-          subject: 'Paid device transfer completed',
-          bodyPreview: `Your registered device has been changed to "${newDev.deviceName}" following confirmed payment (${invoiceNumber}).`,
-        });
+        transaction.update(paymentRef, updatedPayment);
+
+        const { publicData, privateData } = splitStoredUser(user);
+        transaction.set(userRef, publicData);
+        transaction.set(privateUserRef, privateData);
+
+        transaction.set(firestoreRefs.invoice(invoiceId), invoice);
+
+        addNotification(
+          'payment_invoice',
+          `Payment confirmed — Invoice ${invoiceNumber}`,
+          `${payment.description}: ${payment.currency} ${Number(payment.totalAmount).toFixed(2)} paid. Invoice ${invoiceNumber} issued.`,
+        );
+        addAudit(
+          'PAYMENT_CONFIRMED_AND_PROVISIONED',
+          'info',
+          `Confirmed ${payment.purpose} via verified webhook`,
+          `${invoiceNumber} · ${payment.currency} ${Number(payment.totalAmount).toFixed(2)}`,
+        );
+
+        return {
+          kind: 'confirmed' as const,
+          invoice,
+        };
+      });
+
+      if (result.kind === 'missing_payment') {
+        res.status(404).json({ error: 'Payment intent not found.' });
+        return;
       }
-    }
+      if (result.kind === 'missing_user') {
+        res.status(404).json({ error: 'Payment owner account not found.' });
+        return;
+      }
+      if (result.kind === 'invalid_payment') {
+        res.status(409).json({ error: result.message });
+        return;
+      }
+      if (result.kind === 'invalid_entitlement') {
+        res.status(409).json({
+          error: result.message,
+          paymentStatus: 'pending',
+        });
+        return;
+      }
+      if (result.kind === 'idempotent') {
+        res.json({
+          ok: true,
+          idempotent: true,
+          paymentStatus: result.paymentStatus,
+        });
+        return;
+      }
+      if (result.kind === 'failed') {
+        res.json({ ok: true, paymentStatus: 'failed' });
+        return;
+      }
 
-    dispatchNotification(store, {
-      userId: user.id,
-      recipientEmail: user.email,
-      category: 'payment_invoice',
-      subject: `Payment confirmed — Invoice ${invoiceNumber}`,
-      bodyPreview: `${payment.description}: ${payment.currency} ${payment.totalAmount.toFixed(2)} paid. Invoice ${invoiceNumber} issued.`,
+      res.json({
+        ok: true,
+        paymentStatus: 'confirmed',
+        invoice: result.invoice,
+      });
+    })().catch((error) => {
+      console.error('Payment webhook processing failed:', error);
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Unable to process payment webhook.' });
+      }
     });
-    appendAuditLog(store, {
-      actorUserId: user.id,
-      actorEmail: user.email,
-      actorRole: getUserEffectiveRole(store, user),
-      eventType: 'PAYMENT_CONFIRMED_AND_PROVISIONED',
-      severity: 'info',
-      summary: `Confirmed ${payment.purpose} via verified webhook`,
-      details: `${invoiceNumber} · ${payment.currency} ${payment.totalAmount.toFixed(2)}`,
-    });
-
-    saveStore(store);
-    res.json({ ok: true, paymentStatus: 'confirmed', invoice });
   });
 
-  // Sandbox gateway settlement helper (only signs & triggers verified webhook handler in non-production preview)
-  if (IS_NON_PROD) {
+  // Sandbox gateway settlement helper (explicit opt-in; never registered in production)
+  if (IS_PAYMENT_SANDBOX_ENABLED) {
     app.post('/api/payments/sandbox-settle', (req, res) => {
-      const paymentId = typeof req.body?.paymentId === 'string' ? req.body.paymentId : '';
-      const outcome = req.body?.status === 'failed' ? 'failed' : 'confirmed';
+      const paymentId = typeof req.body?.paymentId === 'string' ? req.body.paymentId.trim() : '';
+      const outcome = req.body?.status;
+
+      if (!paymentId) {
+        res.status(400).json({ error: 'A valid payment ID is required.' });
+        return;
+      }
+
+      if (outcome !== 'failed' && outcome !== 'confirmed') {
+        res.status(400).json({ error: 'Payment status must be failed or confirmed.' });
+        return;
+      }
+
       const payload = JSON.stringify({
         paymentId,
         status: outcome,
@@ -2425,169 +3059,113 @@ async function startServer() {
 
   // Billing Summary, Payments & Invoices for logged-in user
   app.get('/api/billing/summary', requireAuth, (req: AuthedRequest, res) => {
-    const store = ensureStore();
-    const user = store.users.find((u) => u.id === req.userId)!;
-    const ownerIds = [user.id, ...(user.companyId ? [user.companyId] : [])];
-    const payments = store.payments
-      .filter((p) => p.userId === user.id || ownerIds.includes(p.ownerId))
-      .map(({ metadata: _m, ...rest }) => rest);
-    const paymentIds = new Set(payments.map((p) => p.id));
-    const invoices = store.invoices.filter((inv) => paymentIds.has(inv.paymentId));
-    res.json({
-      subscription: getEffectiveSubscriptionForUser(store, user),
-      pricing: store.pricingConfig,
-      payments,
-      invoices,
+    void (async () => {
+      if (!req.userId) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const user = await getStoredUser(req.userId);
+      if (!user) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+
+      const pricingSnapshot = await firestoreRefs.pricingConfig().get();
+      if (!pricingSnapshot.exists) {
+        res.status(503).json({ error: 'Billing configuration is not available.' });
+        return;
+      }
+      const pricing = pricingSnapshot.data() as StoreSchema['pricingConfig'];
+
+      const paymentQueries = [
+        firestoreRefs.payments().where('userId', '==', user.id).get(),
+        firestoreRefs.payments().where('ownerId', '==', user.id).get(),
+      ];
+      if (user.companyId) {
+        paymentQueries.push(
+          firestoreRefs.payments().where('ownerId', '==', user.companyId).get(),
+        );
+      }
+
+      const paymentSnapshots = await Promise.all(paymentQueries);
+      const paymentMap = new Map<string, Record<string, unknown>>();
+      for (const snapshot of paymentSnapshots) {
+        for (const doc of snapshot.docs) {
+          const data = doc.data();
+          const { metadata: _metadata, ...publicPayment } = data;
+          paymentMap.set(doc.id, publicPayment);
+        }
+      }
+      const payments = Array.from(paymentMap.values());
+      const paymentIds = Array.from(paymentMap.keys());
+
+      const invoiceSnapshots = await Promise.all(
+        Array.from({ length: Math.ceil(paymentIds.length / 30) }, (_, index) => {
+          const ids = paymentIds.slice(index * 30, (index + 1) * 30);
+          return firestoreRefs.invoices().where('paymentId', 'in', ids).get();
+        }),
+      );
+      const invoices = invoiceSnapshots.flatMap((snapshot) =>
+        snapshot.docs.map((doc) => doc.data()),
+      );
+
+      let subscriptionSource = user.subscription;
+      if (user.companyId) {
+        const companySnapshot = await firestoreRefs.company(user.companyId).get();
+        if (companySnapshot.exists) {
+          const company = companySnapshot.data() as StoredCompany;
+          subscriptionSource = company.subscription;
+        }
+      }
+
+      const projectsSnapshot = await firestoreRefs.userProjects(user.id).get();
+      const subscription = evaluateSubscriptionState(
+        subscriptionSource,
+        pricing.gracePeriodDays,
+        projectsSnapshot.size,
+      );
+
+      res.json({ subscription, pricing, payments, invoices });
+    })().catch((error) => {
+      console.error('Billing summary failed:', error);
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Unable to load billing summary.' });
+      }
     });
   });
 
   // Company Admin Dashboard, Invites, Revocation & Seats (Part 3)
-  app.get('/api/company/dashboard', requireAuth, (req: AuthedRequest, res) => {
-    const store = ensureStore();
-    const user = store.users.find((u) => u.id === req.userId)!;
-    if (!user.companyId) {
-      res.status(404).json({ error: 'No company workspace associated with this account.' });
-      return;
-    }
-    const summary = buildCompanySummary(store, user.companyId);
-    if (!summary) {
-      res.status(404).json({ error: 'Company record not found.' });
-      return;
-    }
-    const companyPayments = store.payments
-      .filter((p) => p.ownerId === user.companyId || p.userId === user.id)
-      .map(({ metadata: _m, ...rest }) => rest);
-    const pIds = new Set(companyPayments.map((p) => p.id));
-    const companyInvoices = store.invoices.filter((i) => pIds.has(i.paymentId));
-    res.json({
-      company: summary,
-      payments: companyPayments,
-      invoices: companyInvoices,
-      pricing: store.pricingConfig,
-    });
-  });
+  // Company Admin Dashboard, Invites, Revocation & Seats (Part 3)
+  // Firestore company dashboard and invitations
+  app.get('/api/company/dashboard',requireAuth,storedBackendRoute(async(req,res)=>{
+    res.json(await storedCompanyDashboard(await requireStoredAccount(req),req.userRole!));
+  }));
+  app.post('/api/company/invite',requireAuth,requireRole('company_admin','admin'),storedBackendRoute(async(req,res)=>{
+    const email=typeof req.body?.email==='string'?req.body.email.trim().toLowerCase():'';
+    const fullName=typeof req.body?.fullName==='string'?req.body.fullName.trim().slice(0,140):'';
+    const companyRole=req.body?.companyRole==='company_admin'?'company_admin':'employee';
+    if(!email.includes('@')||!fullName||email.length>254)throw new BackendMigrationError(400,'Employee full name and valid email are required.');
+    const inviteToken=crypto.randomBytes(20).toString('hex');
+    const result=await inviteStoredEmployee({actorId:req.userId!,targetCompanyId:typeof req.body?.companyId==='string'?req.body.companyId:undefined,
+      email,fullName,companyRole,tokenHash:hashOpaqueToken(inviteToken)});
+    const subject=`Invitation to join ${result.company.name} on CABINETORA`;
+    // Do not persist the raw invitation token in the notification inbox.
+    let emailSent=false;
+    try {
+      const delivery=await sendTransactionalEmail({to:email,subject,
+        text:`Hello ${fullName},\n\n${result.actor.fullName} invited you to join ${result.company.name} (Seat #${result.seatNumber}) on CABINETORA.\n\nOpen ${resolvePublicAppUrl(req)}?inviteToken=${inviteToken} to set your own password and register your device.`});
+      emailSent=delivery.sent;
+    } catch (err) { console.error('Invitation email delivery failed:',err); }
+    try {
+      await createFirestoreNotification({userId:result.actor.id,recipientEmail:email,category:'company_invite',subject,
+        bodyPreview:`Invitation created for ${email}. Email delivery ${emailSent?'succeeded':'was not confirmed'}.`,channels:['in_app']});
+    } catch(err){console.error('Invitation notification write failed:',err);}
+    res.status(201).json({company:await buildStoredCompanySummary(result.company.id),inviteId:result.memberId,emailSent,
+      ...(IS_NON_PROD&&!emailSent?{sandboxInviteToken:inviteToken}:{})});
+  }));
 
-  app.post(
-    '/api/company/invite',
-    requireAuth,
-    requireRole('company_admin', 'admin'),
-    async (req: AuthedRequest, res) => {
-      const store = ensureStore();
-      const actor = store.users.find((u) => u.id === req.userId)!;
-      const targetCompanyId =
-        req.userRole === 'admin' && typeof req.body?.companyId === 'string'
-          ? req.body.companyId
-          : actor.companyId;
-      if (!targetCompanyId) {
-        res.status(400).json({ error: 'Company account is required.' });
-        return;
-      }
-      const company = store.companies.find((c) => c.id === targetCompanyId);
-      if (!company) {
-        res.status(404).json({ error: 'Company not found.' });
-        return;
-      }
-
-      const subState = evaluateSubscriptionState(
-        company.subscription,
-        store.pricingConfig.gracePeriodDays,
-        0,
-      );
-      if (subState.status === 'expired' || subState.status === 'cancelled') {
-        res.status(402).json({
-          error: 'Company subscription has expired. Please renew before assigning new employee seats.',
-        });
-        return;
-      }
-
-      const emailRaw = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-      const fullName = typeof req.body?.fullName === 'string' ? req.body.fullName.trim() : '';
-      const companyRole: 'company_admin' | 'employee' =
-        req.body?.companyRole === 'company_admin' ? 'company_admin' : 'employee';
-
-      if (!emailRaw || !emailRaw.includes('@') || !fullName) {
-        res.status(400).json({ error: 'Employee full name and valid email are required.' });
-        return;
-      }
-      if (
-        store.companyMembers.some(
-          (m) =>
-            m.companyId === company.id &&
-            m.email === emailRaw &&
-            (m.status === 'invited' || m.status === 'active'),
-        )
-      ) {
-        res.status(409).json({ error: 'This employee email already holds an active or pending seat.' });
-        return;
-      }
-
-      const availableSeat = store.companyLicences
-        .filter((l) => l.companyId === company.id && l.status === 'available')
-        .sort((a, b) => a.seatNumber - b.seatNumber)[0];
-
-      if (!availableSeat) {
-        res.status(402).json({
-          code: 'COMPANY_SEAT_LIMIT_REACHED',
-          error:
-            'All paid user licences are currently occupied. Revoke an unused seat or purchase additional seats.',
-        });
-        return;
-      }
-
-      const now = new Date().toISOString();
-      const inviteToken = crypto.randomBytes(20).toString('hex');
-      const memberId = `mem_${crypto.randomUUID()}`;
-      const member = {
-        id: memberId,
-        companyId: company.id,
-        userId: null,
-        email: emailRaw,
-        fullName,
-        companyRole,
-        status: 'invited' as const,
-        inviteTokenHash: hashOpaqueToken(inviteToken),
-        invitedAt: now,
-        joinedAt: null,
-        revokedAt: null,
-        lastLoginAt: null,
-      };
-      store.companyMembers.push(member);
-
-      availableSeat.status = 'assigned';
-      availableSeat.assignedMemberId = memberId;
-      availableSeat.assignedAt = now;
-
-      const baseAppUrl = resolvePublicAppUrl(req);
-      const emailDelivery = await deliverAuthEmail(store, {
-        userId: actor.id,
-        recipientEmail: emailRaw,
-        category: 'company_invite',
-        subject: `Invitation to join ${company.name} on CABINETORA`,
-        bodyPreview: `Hello ${fullName},\n\n${actor.fullName} invited you to join ${company.name} (Seat #${availableSeat.seatNumber}) on CABINETORA.\n\nOpen ${baseAppUrl}?inviteToken=${inviteToken} to set your own password and register your device.`,
-      });
-
-      appendAuditLog(store, {
-        actorUserId: actor.id,
-        actorEmail: actor.email,
-        actorRole: getUserEffectiveRole(store, actor),
-        eventType: 'COMPANY_EMPLOYEE_INVITED',
-        severity: 'info',
-        summary: `Invited ${emailRaw} to ${company.name} Seat #${availableSeat.seatNumber}`,
-        details: `Role: ${companyRole}`,
-      });
-
-      saveStore(store);
-      res.status(201).json({
-        company: buildCompanySummary(store, company.id),
-        inviteId: memberId,
-        emailSent: emailDelivery.sent,
-        ...(IS_NON_PROD && !emailDelivery.sent ? { sandboxInviteToken: inviteToken } : {}),
-      });
-    },
-  );
-
-  // Employee Invite Acceptance (Employee sets OWN password + verifies email + registers 1 device)
-  app.post('/api/company/invites/accept', (req, res) => {
+  // Employee Invite Acceptance (Firestore transaction; one registered device)
+  app.post('/api/company/invites/accept', async (req, res) => {
     const inviteToken = typeof req.body?.inviteToken === 'string' ? req.body.inviteToken.trim() : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
     const fullNameOverride =
@@ -2599,714 +3177,484 @@ async function startServer() {
       res.status(400).json({ error: 'Invitation token is required.' });
       return;
     }
+
     const pwErr = validatePasswordStrength(password);
     if (pwErr) {
       res.status(400).json({ error: pwErr });
       return;
     }
+
     if (!devInfo.installationId) {
       res.status(400).json({ error: 'Device installation identifier is required.' });
       return;
     }
 
-    const store = ensureStore();
     const tokenHash = hashOpaqueToken(inviteToken);
-    const member = store.companyMembers.find(
-      (m) => m.inviteTokenHash === tokenHash && m.status === 'invited',
-    );
-    if (!member) {
-      res.status(404).json({ error: 'Invitation token is invalid, already used, or revoked.' });
-      return;
-    }
-    const company = store.companies.find((c) => c.id === member.companyId);
-    if (!company) {
-      res.status(404).json({ error: 'Company account not found.' });
-      return;
-    }
 
-    if (store.users.some((u) => u.email === member.email)) {
-      res.status(409).json({ error: 'An account with this employee email already exists.' });
-      return;
-    }
-
-    const now = new Date().toISOString();
-    const salt = crypto.randomBytes(16).toString('hex');
-    const userId = `usr_${crypto.randomUUID()}`;
-    const userRole: UserRole =
-      member.companyRole === 'company_admin' ? 'company_admin' : 'client';
-
-    const employeeUser: StoredUser = {
-      id: userId,
-      email: member.email,
-      fullName: fullNameOverride || member.fullName,
-      phone,
-      role: userRole,
-      accountType: 'company',
-      companyId: company.id,
-      emailVerified: true,
-      verificationCodeHash: null,
-      verificationExpiresAt: null,
-      passwordResetTokenHash: null,
-      passwordResetExpiresAt: null,
-      mfaEnabled: false,
-      mfaCodeHash: null,
-      mfaExpiresAt: null,
-      billingTimezone: 'UTC',
-      status: 'active',
-      failedLoginAttempts: 0,
-      lockedUntil: null,
-      passwordSalt: salt,
-      passwordHash: hashPassword(password, salt),
-      company: {
-        organisationName: company.name,
-        details: '',
-        phone,
-        email: member.email,
-        logoDataUrl: null,
-      },
-      subscription: { ...company.subscription },
-      createdAt: now,
-      lastLoginAt: now,
-    };
-
-    store.users.push(employeeUser);
-    store.userRoles.push({
-      userId,
-      role: userRole,
-      assignedBy: `company:${company.id}`,
-      assignedAt: now,
-    });
-
-    member.userId = userId;
-    member.fullName = employeeUser.fullName;
-    member.status = 'active';
-    member.inviteTokenHash = null;
-    member.joinedAt = now;
-    member.lastLoginAt = now;
-
-    const seat = store.companyLicences.find(
-      (l) => l.companyId === company.id && l.assignedMemberId === member.id,
-    );
-    if (seat) {
-      seat.assignedUserId = userId;
-      seat.status = 'assigned';
-    }
-
-    const device: StoredDevice = {
-      id: `dev_${crypto.randomUUID()}`,
-      userId,
-      installationId: devInfo.installationId,
-      deviceName: devInfo.deviceName,
-      platformLabel: devInfo.platform,
-      hasHardwareKey: Boolean(devInfo.publicKeyJwk),
-      hasPasskey: false,
-      publicKeyJwk: devInfo.publicKeyJwk,
-      status: 'active',
-      activatedAt: now,
-      lastActiveAt: now,
-    };
-    store.registeredDevices.push(device);
-    store.deviceChangeHistory.push({
-      id: `dch_${crypto.randomUUID()}`,
-      userId,
-      previousDeviceId: null,
-      previousDeviceName: 'None',
-      newDeviceId: device.id,
-      newDeviceName: device.deviceName,
-      changeDate: now,
-      billingMonthKey: getMonthKeyInTimezone(employeeUser.billingTimezone),
-      reason: 'initial_registration',
-      isFree: true,
-      feePaid: 0,
-      currency: store.pricingConfig.currency,
-      paymentReference: null,
-      adminOverrideByUserId: null,
-    });
-
-    const { token } = createSingleActiveSession(store, employeeUser, userRole, device);
-    dispatchNotification(store, {
-      userId,
-      recipientEmail: employeeUser.email,
-      category: 'welcome',
-      subject: `Welcome to ${company.name} on CABINETORA`,
-      bodyPreview: `Your company employee account (${employeeUser.email}) is active on device "${device.deviceName}".`,
-    });
-    appendAuditLog(store, {
-      actorUserId: userId,
-      actorEmail: employeeUser.email,
-      actorRole: userRole,
-      eventType: 'COMPANY_INVITE_ACCEPTED',
-      severity: 'info',
-      summary: `Employee joined ${company.name} and registered single device`,
-      details: `Device: ${device.deviceName}`,
-    });
-
-    saveStore(store);
-    res.status(201).json({ token, user: buildPublicUser(store, employeeUser) });
-  });
-
-  app.post(
-    '/api/company/members/:memberId/revoke',
-    requireAuth,
-    requireRole('company_admin', 'admin'),
-    (req: AuthedRequest, res) => {
-      const store = ensureStore();
-      const actor = store.users.find((u) => u.id === req.userId)!;
-      const member = store.companyMembers.find((m) => m.id === req.params.memberId);
-      if (!member) {
-        res.status(404).json({ error: 'Member not found.' });
-        return;
-      }
-      if (req.userRole !== 'admin' && member.companyId !== actor.companyId) {
-        res.status(403).json({ error: 'Cannot manage members of another company.' });
-        return;
-      }
-      if (member.userId === actor.id) {
-        res.status(400).json({ error: 'Cannot revoke your own company admin seat.' });
-        return;
-      }
-
-      const now = new Date().toISOString();
-      member.status = 'revoked';
-      member.revokedAt = now;
-      member.inviteTokenHash = null;
-
-      // Free the company licence seat immediately
-      for (const lic of store.companyLicences) {
-        if (lic.companyId === member.companyId && lic.assignedMemberId === member.id) {
-          lic.status = 'available';
-          lic.assignedMemberId = null;
-          lic.assignedUserId = null;
-          lic.assignedAt = null;
-        }
-      }
-
-      if (member.userId) {
-        const empUser = store.users.find((u) => u.id === member.userId);
-        if (empUser) empUser.status = 'suspended';
-        for (const dev of store.registeredDevices) {
-          if (dev.userId === member.userId && dev.status === 'active') {
-            dev.status = 'revoked';
-            dev.revokedAt = now;
-          }
-        }
-        for (const sess of store.sessions) {
-          if (sess.userId === member.userId && sess.active) {
-            sess.active = false;
-            sess.revokedReason = 'company_access_revoked';
-          }
-        }
-        dispatchNotification(store, {
-          userId: member.userId,
-          recipientEmail: member.email,
-          category: 'licence_revoked',
-          subject: 'Company licence access revoked',
-          bodyPreview: `Your company seat access was revoked on ${new Date().toUTCString()} and your active device session has been terminated.`,
+    try {
+      const invitation = await getStoredCompanyInvitation(tokenHash);
+      if (!invitation || invitation.member.status !== 'invited') {
+        res.status(404).json({
+          error: 'Invitation token is invalid, already used, or revoked.',
         });
+        return;
       }
 
-      appendAuditLog(store, {
-        actorUserId: actor.id,
-        actorEmail: actor.email,
-        actorRole: getUserEffectiveRole(store, actor),
-        eventType: 'COMPANY_MEMBER_REVOKED_SEAT_FREED',
-        severity: 'warning',
-        summary: `Revoked employee ${member.email} and freed licence seat`,
-        details: 'Device & sessions revoked; audit history preserved.',
+      const { member, company } = invitation;
+      const now = new Date().toISOString();
+      const salt = crypto.randomBytes(16).toString('hex');
+      const userId = `usr_${crypto.randomUUID()}`;
+      const userRole: UserRole =
+        member.companyRole === 'company_admin' ? 'company_admin' : 'client';
+      const email = member.email.trim().toLowerCase();
+
+      const employeeUser: StoredUser = {
+        id: userId,
+        email,
+        fullName: fullNameOverride || member.fullName,
+        phone,
+        role: userRole,
+        accountType: 'company',
+        companyId: company.id,
+        emailVerified: true,
+        verificationCodeHash: null,
+        verificationExpiresAt: null,
+        passwordResetTokenHash: null,
+        passwordResetExpiresAt: null,
+        mfaEnabled: false,
+        mfaCodeHash: null,
+        mfaExpiresAt: null,
+        billingTimezone: 'UTC',
+        status: 'active',
+        failedLoginAttempts: 0,
+        lockedUntil: null,
+        passwordSalt: salt,
+        passwordHash: hashPassword(password, salt),
+        company: {
+          organisationName: company.name,
+          details: '',
+          phone,
+          email,
+          logoDataUrl: null,
+        },
+        subscription: { ...company.subscription },
+        createdAt: now,
+        lastLoginAt: now,
+      };
+
+      const roleAssignment = {
+        userId,
+        role: userRole,
+        assignedBy: `company:${company.id}`,
+        assignedAt: now,
+      };
+
+      const device: StoredDevice = {
+        id: `dev_${crypto.randomUUID()}`,
+        userId,
+        installationId: devInfo.installationId,
+        deviceName: devInfo.deviceName,
+        platformLabel: devInfo.platform,
+        hasHardwareKey: Boolean(devInfo.publicKeyJwk),
+        hasPasskey: false,
+        publicKeyJwk: devInfo.publicKeyJwk,
+        status: 'active',
+        activatedAt: now,
+        lastActiveAt: now,
+      };
+
+      const deviceChange: DeviceChangeRecord = {
+        id: `dch_${crypto.randomUUID()}`,
+        userId,
+        previousDeviceId: null,
+        previousDeviceName: 'None',
+        newDeviceId: device.id,
+        newDeviceName: device.deviceName,
+        changeDate: now,
+        billingMonthKey: getMonthKeyInTimezone(employeeUser.billingTimezone),
+        reason: 'initial_registration',
+        isFree: true,
+        feePaid: 0,
+        currency: 'ZAR',
+        paymentReference: null,
+        adminOverrideByUserId: null,
+      };
+
+      const sessionId = `sess_${crypto.randomUUID()}`;
+      const token = signSessionToken(sessionId, userId, userRole);
+      const session: StoredSession = {
+        id: sessionId,
+        userId,
+        role: userRole,
+        deviceId: device.id,
+        installationId: device.installationId,
+        tokenHash: hashOpaqueToken(token),
+        active: true,
+        createdAt: now,
+        lastSeenAt: now,
+        expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
+      };
+
+      await acceptStoredCompanyInvitation({
+        companyId: company.id,
+        memberId: member.id,
+        tokenHash,
+        user: employeeUser,
+        roleAssignment,
+        device,
+        deviceChange,
+        session,
+        audit: {
+          actorUserId: userId,
+          actorEmail: email,
+          actorRole: userRole,
+          eventType: 'COMPANY_INVITE_ACCEPTED',
+          severity: 'info',
+          summary: `Employee joined ${company.name} and registered single device`,
+          details: `Device: ${device.deviceName}`,
+        },
       });
 
-      saveStore(store);
-      res.json({ company: buildCompanySummary(store, member.companyId) });
-    },
-  );
+      const publicUser = await buildStoredPublicUser(employeeUser);
+      res.status(201).json({ token, user: publicUser });
+    } catch (error) {
+      const code = error instanceof Error ? error.message : '';
 
-  app.post(
-    '/api/company/members/:memberId/toggle-disable',
-    requireAuth,
-    requireRole('company_admin', 'admin'),
-    (req: AuthedRequest, res) => {
-      const store = ensureStore();
-      const actor = store.users.find((u) => u.id === req.userId)!;
-      const member = store.companyMembers.find((m) => m.id === req.params.memberId);
-      if (!member) {
-        res.status(404).json({ error: 'Member not found.' });
-        return;
-      }
-      if (req.userRole !== 'admin' && member.companyId !== actor.companyId) {
-        res.status(403).json({ error: 'Cannot manage members of another company.' });
-        return;
-      }
-      if (member.status === 'revoked' || member.status === 'invited') {
-        res.status(400).json({ error: 'Only active or disabled employees can be toggled.' });
+      if (code === 'EMAIL_ALREADY_REGISTERED') {
+        res.status(409).json({
+          error: 'An account with this employee email already exists.',
+        });
         return;
       }
 
-      const nextStatus = member.status === 'disabled' ? 'active' : 'disabled';
-      member.status = nextStatus;
-      if (member.userId) {
-        const u = store.users.find((x) => x.id === member.userId);
-        if (u) u.status = nextStatus === 'disabled' ? 'suspended' : 'active';
-        if (nextStatus === 'disabled') {
-          for (const s of store.sessions) {
-            if (s.userId === member.userId && s.active) {
-              s.active = false;
-              s.revokedReason = 'company_member_disabled';
-            }
-          }
-        }
+      if (
+        code === 'INVITATION_NOT_FOUND' ||
+        code === 'INVITATION_COMPANY_NOT_FOUND' ||
+        code === 'INVITATION_INVALID_OR_ALREADY_USED'
+      ) {
+        res.status(404).json({
+          error: 'Invitation token is invalid, already used, or revoked.',
+        });
+        return;
       }
-      saveStore(store);
-      res.json({ company: buildCompanySummary(store, member.companyId) });
-    },
-  );
 
-  // Notifications Inbox
-  app.get('/api/notifications', requireAuth, (req: AuthedRequest, res) => {
-    const store = ensureStore();
-    const list = store.notificationRecords
-      .filter((n) => n.userId === req.userId)
-      .slice(0, 60);
-    res.json({ notifications: list });
-  });
+      if (code === 'INVITATION_LICENCE_NOT_RESERVED') {
+        res.status(409).json({
+          error: 'The reserved company licence is no longer available. Contact your company administrator.',
+        });
+        return;
+      }
 
-  app.post('/api/notifications/read', requireAuth, (req: AuthedRequest, res) => {
-    const store = ensureStore();
-    const targetId = typeof req.body?.id === 'string' ? req.body.id : null;
-    for (const n of store.notificationRecords) {
-      if (n.userId === req.userId && (!targetId || n.id === targetId)) {
-        n.read = true;
+      if (
+        code === 'INVITATION_EMAIL_MISMATCH' ||
+        code === 'INVITATION_ROLE_MISMATCH' ||
+        code === 'INVALID_INVITATION_ACCEPTANCE' ||
+        code === 'INVITATION_ACCEPTANCE_USER_MISMATCH' ||
+        code === 'INVITATION_ACCEPTANCE_DEVICE_OR_ROLE_INVALID'
+      ) {
+        res.status(400).json({ error: 'Invitation details are invalid.' });
+        return;
+      }
+
+      console.error('Company invitation acceptance failed:', error);
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Unable to accept company invitation.' });
       }
     }
-    saveStore(store);
-    res.json({ ok: true });
   });
 
-  // Takelight AI Support & Escalation (Part 6)
-  function escalateConversationToHumanTicket(params: {
-    store: StoreSchema;
-    user: StoredUser;
-    category: SupportCategory;
-    reason: string;
-    latestMessage: string;
-    history: { senderRole: 'customer' | 'ai'; body: string; createdAt?: string }[];
-    stepsAttempted: string[];
-    errorContext?: string;
-  }) {
-    const { store, user } = params;
-    const now = new Date().toISOString();
-    const ticketId = `tkt_${crypto.randomUUID()}`;
-    const ticketNumber = generateTicketNumber(store);
-    const subState = getEffectiveSubscriptionForUser(store, user);
-    const companyName = user.company.organisationName || 'Individual';
+  app.post('/api/company/members/:memberId/revoke',requireAuth,requireRole('company_admin','admin'),
+    storedBackendRoute(async(req,res)=>{
+      const company=await changeStoredCompanyMember(await requireStoredAccount(req),req.userRole!,String(req.params.memberId),'revoke');
+      res.json({company});
+    }));
+  app.post('/api/company/members/:memberId/toggle-disable',requireAuth,requireRole('company_admin','admin'),
+    storedBackendRoute(async(req,res)=>{
+      const company=await changeStoredCompanyMember(await requireStoredAccount(req),req.userRole!,String(req.params.memberId),'toggle');
+      res.json({company});
+    }));
 
-    const ticket = {
-      id: ticketId,
-      ticketNumber,
-      userId: user.id,
-      userEmail: user.email,
-      userName: user.fullName,
-      companyName,
-      subscriptionSummary: `${subState.plan.toUpperCase()} (${subState.status})`,
-      category: params.category,
-      subject: params.latestMessage.slice(0, 80) || 'Support Escalation',
-      status: 'Waiting for Agent' as SupportTicketStatus,
-      assignedAgentId: null,
-      assignedAgentName: null,
-      aiEscalated: true,
-      escalationReason: params.reason,
-      stepsAttempted: params.stepsAttempted,
-      errorContext: params.errorContext || '',
-      createdAt: now,
-      updatedAt: now,
-      resolvedAt: null,
-    };
-    store.supportTickets.unshift(ticket);
+  // Firestore notifications and support
+  const storedSupportRoute = (
+    handler: (req: AuthedRequest, res: Response) => Promise<void>,
+  ) => (req: AuthedRequest, res: Response) => {
+    void handler(req, res).catch((error) => {
+      if (res.headersSent) return;
 
-    for (const item of params.history) {
-      store.supportMessages.push({
-        id: `msg_${crypto.randomUUID()}`,
-        ticketId,
-        senderRole: item.senderRole,
-        senderId: item.senderRole === 'customer' ? user.id : null,
-        senderName: item.senderRole === 'customer' ? user.fullName : 'Takelight AI Assistant',
-        body: item.body,
-        isInternalNote: false,
-        createdAt: item.createdAt || now,
+      if (error instanceof SupportRepositoryError) {
+        res.status(error.status).json({ error: error.message });
+        return;
+      }
+
+      console.error('Firestore support operation failed:', error);
+
+      res.status(500).json({
+        error: 'Unable to complete the support operation.',
       });
-    }
-
-    store.supportMessages.push({
-      id: `msg_${crypto.randomUUID()}`,
-      ticketId,
-      senderRole: 'customer',
-      senderId: user.id,
-      senderName: user.fullName,
-      body: params.latestMessage,
-      isInternalNote: false,
-      createdAt: now,
     });
+  };
 
-    const handoverBody = `I’m transferring your enquiry to our human support team. Your support reference number is ${ticketNumber}. Our team will continue from where the AI assistant left off.`;
-    store.supportMessages.push({
-      id: `msg_${crypto.randomUUID()}`,
-      ticketId,
-      senderRole: 'system',
-      senderId: null,
-      senderName: 'Takelight Support System',
-      body: handoverBody,
-      isInternalNote: false,
-      createdAt: now,
-    });
+  function storedSupportHistory(raw: unknown) {
+    const list = Array.isArray(raw) ? raw : [];
 
-    dispatchNotification(store, {
-      userId: user.id,
-      recipientEmail: user.email,
-      category: 'support_ticket',
-      subject: `Support Ticket ${ticketNumber} Opened`,
-      bodyPreview: `Your enquiry was transferred to Takelight human support (${ticketNumber}). Reason: ${params.reason}`,
-    });
-    appendAuditLog(store, {
-      actorUserId: user.id,
-      actorEmail: user.email,
-      actorRole: getUserEffectiveRole(store, user),
-      eventType: 'AI_SUPPORT_ESCALATED_TO_HUMAN',
-      severity: params.category === 'security' ? 'warning' : 'info',
-      summary: `Support ticket ${ticketNumber} created via AI handover`,
-      details: `Category: ${params.category}; Reason: ${params.reason}`,
-    });
-
-    const ticketMsgs = store.supportMessages.filter(
-      (m) => m.ticketId === ticketId && !m.isInternalNote,
-    );
-    return { ticket: { ...ticket, messages: ticketMsgs }, handoverBody };
+    return list
+      .filter(item => item && typeof item.body === 'string')
+      .slice(-100)
+      .map(item => ({
+        senderRole: (item.senderRole === 'ai' ? 'ai' : 'customer') as 'ai' | 'customer',
+        body: String(item.body).slice(0, 1500),
+        createdAt: typeof item.createdAt === 'string' &&
+          Number.isFinite(Date.parse(item.createdAt))
+          ? new Date(item.createdAt).toISOString()
+          : undefined,
+      }));
   }
 
-  app.get('/api/support/my-tickets', requireAuth, (req: AuthedRequest, res) => {
-    const store = ensureStore();
-    const tickets = store.supportTickets
-      .filter((t) => t.userId === req.userId)
-      .map((t) => ({
-        ...t,
-        messages: store.supportMessages.filter(
-          (m) => m.ticketId === t.id && !m.isInternalNote,
-        ),
-      }));
-    const activeHumanTicket =
-      tickets.find(
-        (t) =>
-          t.status === 'Waiting for Agent' ||
-          t.status === 'Assigned' ||
-          t.status === 'In Progress' ||
-          t.status === 'Waiting for Customer' ||
-          t.status === 'Escalated to Admin',
-      ) ?? null;
-    res.json({ tickets, activeHumanTicket });
-  });
+  app.get(
+    '/api/notifications',
+    requireAuth,
+    storedSupportRoute(async (req, res) => {
+      const notifications = await listStoredNotifications(req.userId!);
+      res.json({ notifications });
+    }),
+  );
 
-  app.post('/api/support/chat', requireAuth, async (req: AuthedRequest, res) => {
-    const message = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
-    const historyRaw = Array.isArray(req.body?.history) ? req.body.history : [];
-    const errorContext =
-      typeof req.body?.errorContext === 'string' ? req.body.errorContext.slice(0, 300) : '';
+  app.post(
+    '/api/notifications/read',
+    requireAuth,
+    storedSupportRoute(async (req, res) => {
+      const targetId = typeof req.body?.id === 'string'
+        ? req.body.id
+        : null;
 
-    if (!message) {
-      res.status(400).json({ error: 'Support message cannot be empty.' });
-      return;
-    }
+      await markStoredNotificationsRead(req.userId!, targetId);
 
-    const store = ensureStore();
-    const user = store.users.find((u) => u.id === req.userId)!;
+      res.json({ ok: true });
+    }),
+  );
 
-    // Anti-Loop Rule: If customer already has an open human-handled ticket, route straight to human ticket
-    const openHumanTicket = store.supportTickets.find(
-      (t) =>
-        t.userId === user.id &&
-        (t.status === 'Waiting for Agent' ||
-          t.status === 'Assigned' ||
-          t.status === 'In Progress' ||
-          t.status === 'Waiting for Customer' ||
-          t.status === 'Escalated to Admin'),
-    );
+  app.get(
+    '/api/support/my-tickets',
+    requireAuth,
+    storedSupportRoute(async (req, res) => {
+      res.json(await listStoredCustomerTickets(req.userId!));
+    }),
+  );
 
-    if (openHumanTicket) {
-      const now = new Date().toISOString();
-      const msgRecord = {
-        id: `msg_${crypto.randomUUID()}`,
-        ticketId: openHumanTicket.id,
-        senderRole: 'customer' as const,
-        senderId: user.id,
-        senderName: user.fullName,
-        body: message,
-        isInternalNote: false,
-        createdAt: now,
-      };
-      store.supportMessages.push(msgRecord);
-      openHumanTicket.updatedAt = now;
-      if (openHumanTicket.status === 'Waiting for Customer') {
-        openHumanTicket.status = 'In Progress';
-      }
-      saveStore(store);
-      const msgs = store.supportMessages.filter(
-        (m) => m.ticketId === openHumanTicket.id && !m.isInternalNote,
-      );
-      res.json({
-        mode: 'human_ticket',
-        escalated: false,
-        reply: `Your message has been added to open support ticket ${openHumanTicket.ticketNumber}. A Takelight support agent will continue from here.`,
-        ticket: { ...openHumanTicket, messages: msgs },
-      });
-      return;
-    }
-
-    const sanitizedHistory: { senderRole: 'customer' | 'ai'; body: string; createdAt?: string }[] =
-      historyRaw
-        .filter(
-          (h: unknown): h is { senderRole: string; body: string; createdAt?: string } =>
-            Boolean(h) && typeof (h as { body?: unknown }).body === 'string',
-        )
-        .map((h: { senderRole: string; body: string; createdAt?: string }) => ({
-          senderRole: (h.senderRole === 'ai' ? 'ai' : 'customer') as 'ai' | 'customer',
-          body: String(h.body).slice(0, 1500),
-          createdAt: typeof h.createdAt === 'string' ? h.createdAt : undefined,
-        }));
-
-    const subState = getEffectiveSubscriptionForUser(store, user);
-    const activeDev = store.registeredDevices.find(
-      (d) => d.userId === user.id && d.status === 'active',
-    );
-
-    const evalResult = await runAiFirstResponder({
-      message,
-      history: sanitizedHistory,
-      customerContext: {
-        fullName: user.fullName,
-        accountType: user.accountType,
-        subscriptionStatus: subState.status,
-        subscriptionPlan: subState.plan,
-        activeDeviceName: activeDev?.deviceName ?? null,
-      },
-    });
-
-    if (!evalResult.ok && evalResult.aiUnavailable) {
-      res.status(503).json({
-        aiUnavailable: true,
-        error: evalResult.errorMessage || 'AI assistant unavailable right now.',
-      });
-      return;
-    }
-
-    if (evalResult.shouldEscalate) {
-      const { ticket, handoverBody } = escalateConversationToHumanTicket({
-        store,
-        user,
-        category: evalResult.category,
-        reason: evalResult.escalationReason || 'Transferred to human support',
-        latestMessage: message,
-        history: sanitizedHistory,
-        stepsAttempted: evalResult.stepsSuggested,
-        errorContext,
-      });
-      saveStore(store);
-      res.json({
-        mode: 'human_ticket',
-        escalated: true,
-        reply: handoverBody,
-        ticket,
-      });
-      return;
-    }
-
-    res.json({
-      mode: 'ai',
-      escalated: false,
-      reply: evalResult.reply,
-      category: evalResult.category,
-      stepsSuggested: evalResult.stepsSuggested,
-    });
-  });
-
-  app.post('/api/support/escalate', requireAuth, (req: AuthedRequest, res) => {
-    const store = ensureStore();
-    const user = store.users.find((u) => u.id === req.userId)!;
-    const message =
-      typeof req.body?.message === 'string' && req.body.message.trim()
+  app.post(
+    '/api/support/chat',
+    requireAuth,
+    storedSupportRoute(async (req, res) => {
+      const message = typeof req.body?.message === 'string'
         ? req.body.message.trim()
-        : 'Customer requested direct transfer to a human support agent.';
-    const category = sanitizeSupportCategory(req.body?.category);
-    const reason =
-      typeof req.body?.reason === 'string' && req.body.reason.trim()
-        ? req.body.reason.trim()
-        : 'Manual customer escalation to human support.';
-    const historyRaw = Array.isArray(req.body?.history) ? req.body.history : [];
-    const sanitizedHistory: { senderRole: 'customer' | 'ai'; body: string; createdAt?: string }[] =
-      historyRaw
-        .filter(
-          (h: unknown): h is { senderRole: string; body: string; createdAt?: string } =>
-            Boolean(h) && typeof (h as { body?: unknown }).body === 'string',
-        )
-        .map((h: { senderRole: string; body: string; createdAt?: string }) => ({
-          senderRole: (h.senderRole === 'ai' ? 'ai' : 'customer') as 'ai' | 'customer',
-          body: String(h.body).slice(0, 1500),
-          createdAt: typeof h.createdAt === 'string' ? h.createdAt : undefined,
-        }));
+        : '';
 
-    const { ticket, handoverBody } = escalateConversationToHumanTicket({
-      store,
-      user,
-      category,
-      reason,
-      latestMessage: message,
-      history: sanitizedHistory,
-      stepsAttempted: [],
-      errorContext: typeof req.body?.errorContext === 'string' ? req.body.errorContext : '',
-    });
-    saveStore(store);
-    res.status(201).json({ escalated: true, reply: handoverBody, ticket });
-  });
+      if (!message) {
+        res.status(400).json({ error: 'Support message cannot be empty.' });
+        return;
+      }
 
-  // Support Staff Agent Workspace APIs (Part 5 & 6)
+      const user = await getStoredUser(req.userId!);
+
+      if (!user) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+
+      const existing = await appendToStoredOpenTicket(user, message);
+
+      if (existing) {
+        res.json({
+          mode: 'human_ticket',
+          escalated: false,
+          reply: `Your message has been added to open support ticket ${existing.ticketNumber}. A Takelight support agent will continue from here.`,
+          ticket: existing,
+        });
+
+        return;
+      }
+
+      const history = storedSupportHistory(req.body?.history);
+      const publicUser = await buildStoredPublicUser(user);
+
+      const evaluation = await runAiFirstResponder({
+        message,
+        history,
+        customerContext: {
+          fullName: user.fullName,
+          accountType: user.accountType,
+          subscriptionStatus: publicUser.subscription.status,
+          subscriptionPlan: publicUser.subscription.plan,
+          activeDeviceName: publicUser.activeDevice?.deviceName ?? null,
+        },
+      });
+
+      if (!evaluation.ok && evaluation.aiUnavailable) {
+        res.status(503).json({
+          aiUnavailable: true,
+          error: evaluation.errorMessage || 'AI assistant unavailable right now.',
+        });
+        return;
+      }
+
+      if (evaluation.shouldEscalate) {
+        const result = await createOrReuseStoredSupportTicket({
+          user,
+          role: publicUser.role,
+          subscriptionSummary: `${publicUser.subscription.plan.toUpperCase()} (${publicUser.subscription.status})`,
+          category: evaluation.category,
+          reason: evaluation.escalationReason || 'Transferred to human support',
+          latestMessage: message,
+          history,
+          stepsAttempted: evaluation.stepsSuggested,
+          errorContext: typeof req.body?.errorContext === 'string'
+            ? req.body.errorContext.slice(0, 300)
+            : '',
+        });
+
+        res.json({
+          mode: 'human_ticket',
+          escalated: result.created,
+          reply: result.handoverBody,
+          ticket: result.ticket,
+        });
+
+        return;
+      }
+
+      // Recheck after AI processing in case another request opened a ticket.
+      const concurrentTicket = await appendToStoredOpenTicket(user, message);
+
+      if (concurrentTicket) {
+        res.json({
+          mode: 'human_ticket',
+          escalated: false,
+          reply: `Your message has been added to open support ticket ${concurrentTicket.ticketNumber}.`,
+          ticket: concurrentTicket,
+        });
+        return;
+      }
+
+      res.json({
+        mode: 'ai',
+        escalated: false,
+        reply: evaluation.reply,
+        category: evaluation.category,
+        stepsSuggested: evaluation.stepsSuggested,
+      });
+    }),
+  );
+
+  app.post(
+    '/api/support/escalate',
+    requireAuth,
+    storedSupportRoute(async (req, res) => {
+      const user = await getStoredUser(req.userId!);
+
+      if (!user) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+
+      const publicUser = await buildStoredPublicUser(user);
+
+      const message =
+        typeof req.body?.message === 'string' && req.body.message.trim()
+          ? req.body.message.trim()
+          : 'Customer requested direct transfer to a human support agent.';
+
+      const result = await createOrReuseStoredSupportTicket({
+        user,
+        role: publicUser.role,
+        subscriptionSummary: `${publicUser.subscription.plan.toUpperCase()} (${publicUser.subscription.status})`,
+        category: sanitizeSupportCategory(req.body?.category),
+        reason:
+          typeof req.body?.reason === 'string' && req.body.reason.trim()
+            ? req.body.reason.trim()
+            : 'Manual customer escalation to human support.',
+        latestMessage: message,
+        history: storedSupportHistory(req.body?.history),
+        stepsAttempted: [],
+        errorContext: typeof req.body?.errorContext === 'string'
+          ? req.body.errorContext.slice(0, 1000)
+          : '',
+      });
+
+      res.status(result.created ? 201 : 200).json({
+        escalated: true,
+        reply: result.handoverBody,
+        ticket: result.ticket,
+      });
+    }),
+  );
+
   app.get(
     '/api/support/agent/tickets',
     requireAuth,
     requireRole('support_staff', 'admin'),
-    (req: AuthedRequest, res) => {
-      const store = ensureStore();
-      const statusFilter = typeof req.query.status === 'string' ? req.query.status : '';
-      const categoryFilter = typeof req.query.category === 'string' ? req.query.category : '';
+    storedSupportRoute(async (req, res) => {
+      const statusFilter = typeof req.query.status === 'string'
+        ? req.query.status
+        : '';
 
-      const tickets = store.supportTickets
-        .filter((t) => (!statusFilter ? true : t.status === statusFilter))
-        .filter((t) => (!categoryFilter ? true : t.category === categoryFilter))
-        .map((t) => {
-          const customer = store.users.find((u) => u.id === t.userId);
-          return {
-            ...t,
-            customerAccountStatus: customer?.status ?? 'unknown',
-            customerDeviceName:
-              store.registeredDevices.find((d) => d.userId === t.userId && d.status === 'active')
-                ?.deviceName ?? null,
-            messages: store.supportMessages.filter((m) => m.ticketId === t.id),
-          };
-        });
+      const categoryFilter = typeof req.query.category === 'string'
+        ? req.query.category
+        : '';
 
-      const agents = store.users
-        .filter((u) => {
-          const r = getUserEffectiveRole(store, u);
-          return r === 'support_staff' || r === 'admin';
-        })
-        .map((u) => ({
-          id: u.id,
-          fullName: u.fullName,
-          email: u.email,
-          role: getUserEffectiveRole(store, u),
-        }));
-
-      res.json({ tickets, agents });
-    },
+      res.json(
+        await listStoredAgentWorkspace(statusFilter, categoryFilter),
+      );
+    }),
   );
 
   app.post(
     '/api/support/agent/tickets/:id/accept',
     requireAuth,
     requireRole('support_staff', 'admin'),
-    (req: AuthedRequest, res) => {
-      const store = ensureStore();
-      const agent = store.users.find((u) => u.id === req.userId)!;
-      const ticket = store.supportTickets.find((t) => t.id === req.params.id);
-      if (!ticket) {
-        res.status(404).json({ error: 'Ticket not found.' });
-        return;
-      }
-      const now = new Date().toISOString();
-      ticket.assignedAgentId = agent.id;
-      ticket.assignedAgentName = agent.fullName;
-      ticket.status = 'Assigned';
-      ticket.updatedAt = now;
-      store.supportMessages.push({
-        id: `msg_${crypto.randomUUID()}`,
-        ticketId: ticket.id,
-        senderRole: 'system',
-        senderId: agent.id,
-        senderName: 'Takelight Support System',
-        body: `${agent.fullName} accepted ticket ${ticket.ticketNumber}.`,
-        isInternalNote: false,
-        createdAt: now,
+    storedSupportRoute(async (req, res) => {
+      const ticket = await mutateStoredSupportTicket({
+        ticketId: String(req.params.id),
+        actorId: req.userId!,
+        action: { type: 'accept' },
       });
-      saveStore(store);
-      res.json({
-        ticket: {
-          ...ticket,
-          messages: store.supportMessages.filter((m) => m.ticketId === ticket.id),
-        },
-      });
-    },
+
+      res.json({ ticket });
+    }),
   );
 
   app.post(
     '/api/support/agent/tickets/:id/reply',
     requireAuth,
     requireRole('support_staff', 'admin'),
-    (req: AuthedRequest, res) => {
-      const store = ensureStore();
-      const agent = store.users.find((u) => u.id === req.userId)!;
-      const ticket = store.supportTickets.find((t) => t.id === req.params.id);
-      if (!ticket) {
-        res.status(404).json({ error: 'Ticket not found.' });
-        return;
-      }
-      const body = typeof req.body?.body === 'string' ? req.body.body.trim() : '';
-      const isInternalNote = Boolean(req.body?.isInternalNote);
+    storedSupportRoute(async (req, res) => {
+      const body = typeof req.body?.body === 'string'
+        ? req.body.body.trim()
+        : '';
+
       if (!body) {
         res.status(400).json({ error: 'Reply message cannot be empty.' });
         return;
       }
 
-      const now = new Date().toISOString();
-      if (!ticket.assignedAgentId) {
-        ticket.assignedAgentId = agent.id;
-        ticket.assignedAgentName = agent.fullName;
-      }
-      if (!isInternalNote && (ticket.status === 'Waiting for Agent' || ticket.status === 'Assigned' || ticket.status === 'New')) {
-        ticket.status = 'In Progress';
-      }
-      ticket.updatedAt = now;
-
-      store.supportMessages.push({
-        id: `msg_${crypto.randomUUID()}`,
-        ticketId: ticket.id,
-        senderRole: req.userRole === 'admin' ? 'admin' : 'agent',
-        senderId: agent.id,
-        senderName: agent.fullName,
-        body,
-        isInternalNote,
-        createdAt: now,
-      });
-
-      if (!isInternalNote) {
-        dispatchNotification(store, {
-          userId: ticket.userId,
-          recipientEmail: ticket.userEmail,
-          category: 'support_reply',
-          subject: `New reply on Ticket ${ticket.ticketNumber}`,
-          bodyPreview: `${agent.fullName} replied to your support ticket ${ticket.ticketNumber}: "${body.slice(0, 140)}"`,
-        });
-      }
-
-      saveStore(store);
-      res.json({
-        ticket: {
-          ...ticket,
-          messages: store.supportMessages.filter((m) => m.ticketId === ticket.id),
+      const ticket = await mutateStoredSupportTicket({
+        ticketId: String(req.params.id),
+        actorId: req.userId!,
+        action: {
+          type: 'reply',
+          body,
+          isInternalNote: Boolean(req.body?.isInternalNote),
         },
       });
-    },
+
+      res.json({ ticket });
+    }),
   );
 
   app.post(
     '/api/support/agent/tickets/:id/status',
     requireAuth,
     requireRole('support_staff', 'admin'),
-    (req: AuthedRequest, res) => {
+    storedSupportRoute(async (req, res) => {
       const allowed: SupportTicketStatus[] = [
         'New',
         'Waiting for Agent',
@@ -3317,142 +3665,54 @@ async function startServer() {
         'Resolved',
         'Closed',
       ];
-      const nextStatus = req.body?.status as SupportTicketStatus;
-      if (!allowed.includes(nextStatus)) {
+
+      const status = req.body?.status as SupportTicketStatus;
+
+      if (!allowed.includes(status)) {
         res.status(400).json({ error: 'Invalid ticket status.' });
         return;
       }
-      const store = ensureStore();
-      const agent = store.users.find((u) => u.id === req.userId)!;
-      const ticket = store.supportTickets.find((t) => t.id === req.params.id);
-      if (!ticket) {
-        res.status(404).json({ error: 'Ticket not found.' });
-        return;
-      }
-      const now = new Date().toISOString();
-      ticket.status = nextStatus;
-      ticket.updatedAt = now;
-      if (nextStatus === 'Resolved' || nextStatus === 'Closed') {
-        ticket.resolvedAt = now;
-      } else {
-        ticket.resolvedAt = null;
-      }
 
-      store.supportMessages.push({
-        id: `msg_${crypto.randomUUID()}`,
-        ticketId: ticket.id,
-        senderRole: 'system',
-        senderId: agent.id,
-        senderName: 'Takelight Support System',
-        body: `Ticket status changed to "${nextStatus}" by ${agent.fullName}.`,
-        isInternalNote: false,
-        createdAt: now,
+      const ticket = await mutateStoredSupportTicket({
+        ticketId: String(req.params.id),
+        actorId: req.userId!,
+        action: { type: 'status', status },
       });
 
-      if (nextStatus === 'Resolved' || nextStatus === 'Closed' || nextStatus === 'Escalated to Admin') {
-        dispatchNotification(store, {
-          userId: ticket.userId,
-          recipientEmail: ticket.userEmail,
-          category: 'support_status',
-          subject: `Ticket ${ticket.ticketNumber} status: ${nextStatus}`,
-          bodyPreview:
-            nextStatus === 'Resolved'
-              ? `Your support ticket ${ticket.ticketNumber} has been marked Resolved. Future chat questions will start with Takelight AI.`
-              : `Your support ticket ${ticket.ticketNumber} is now ${nextStatus}.`,
-        });
-      }
-
-      saveStore(store);
-      res.json({
-        ticket: {
-          ...ticket,
-          messages: store.supportMessages.filter((m) => m.ticketId === ticket.id),
-        },
-      });
-    },
+      res.json({ ticket });
+    }),
   );
 
   app.post(
     '/api/support/agent/tickets/:id/assign',
     requireAuth,
     requireRole('support_staff', 'admin'),
-    (req: AuthedRequest, res) => {
-      const targetAgentId = typeof req.body?.agentId === 'string' ? req.body.agentId : '';
-      const store = ensureStore();
-      const ticket = store.supportTickets.find((t) => t.id === req.params.id);
-      const targetAgent = store.users.find((u) => u.id === targetAgentId);
-      if (!ticket || !targetAgent) {
-        res.status(404).json({ error: 'Ticket or agent not found.' });
-        return;
-      }
-      ticket.assignedAgentId = targetAgent.id;
-      ticket.assignedAgentName = targetAgent.fullName;
-      ticket.status = 'Assigned';
-      ticket.updatedAt = new Date().toISOString();
-      saveStore(store);
-      res.json({
-        ticket: {
-          ...ticket,
-          messages: store.supportMessages.filter((m) => m.ticketId === ticket.id),
-        },
+    storedSupportRoute(async (req, res) => {
+      const agentId = typeof req.body?.agentId === 'string'
+        ? req.body.agentId
+        : '';
+
+      const ticket = await mutateStoredSupportTicket({
+        ticketId: String(req.params.id),
+        actorId: req.userId!,
+        action: { type: 'assign', agentId },
       });
-    },
+
+      res.json({ ticket });
+    }),
   );
 
-  // Admin Dashboard APIs (Strictly Admin Only + MFA step-up on sensitive mutations — Part 5 & 7)
-  app.get('/api/admin/overview', requireAuth, requireRole('admin'), (_req, res) => {
-    const store = ensureStore();
-    const confirmedPayments = store.payments.filter((p) => p.status === 'confirmed');
-    const totalRevenue = confirmedPayments.reduce((s, p) => s + p.totalAmount, 0);
-    const activeSubs = store.users.filter(
-      (u) => getEffectiveSubscriptionForUser(store, u).status === 'active',
-    ).length;
-
-    res.json({
-      stats: {
-        totalUsers: store.users.length,
-        totalCompanies: store.companies.length,
-        activeSubscriptions: activeSubs,
-        registeredDevices: store.registeredDevices.filter((d) => d.status === 'active').length,
-        openSupportTickets: store.supportTickets.filter(
-          (t) => t.status !== 'Resolved' && t.status !== 'Closed',
-        ).length,
-        escalatedToAdminTickets: store.supportTickets.filter(
-          (t) => t.status === 'Escalated to Admin',
-        ).length,
-        totalRevenue: Math.round(totalRevenue * 100) / 100,
-        currency: store.pricingConfig.currency,
-        criticalAlertsCount: store.securityAuditLogs.filter((l) => l.severity === 'critical').length,
-      },
-      pricing: store.pricingConfig,
-      users: store.users.map((u) => buildPublicUser(store, u)),
-      companies: store.companies
-        .map((c) => buildCompanySummary(store, c.id))
-        .filter((x): x is NonNullable<typeof x> => Boolean(x)),
-      devices: store.registeredDevices.map(sanitizeDevice),
-      deviceHistory: store.deviceChangeHistory.slice(0, 100),
-      payments: store.payments.map(({ metadata: _m, ...rest }) => rest).slice(0, 100),
-      invoices: store.invoices.slice(0, 100),
-      notifications: store.notificationRecords.slice(0, 80),
-    });
-  });
-
-  app.get('/api/admin/audit-logs', requireAuth, requireRole('admin'), (_req, res) => {
-    const store = ensureStore();
-    res.json({ auditLogs: store.securityAuditLogs.slice(0, 300) });
-  });
-
-  app.put(
-    '/api/admin/pricing',
-    requireAuth,
-    requireRole('admin'),
-    checkMfaStepUp,
-    (req: AuthedRequest, res) => {
-      const store = ensureStore();
-      const actor = store.users.find((u) => u.id === req.userId)!;
+  // Firestore administration; MFA step-up retained on sensitive mutations.
+  app.get('/api/admin/overview',requireAuth,requireRole('admin'),
+    storedBackendRoute(async(_req,res)=>{res.json(await storedAdminOverview());}));
+  app.get('/api/admin/audit-logs',requireAuth,requireRole('admin'),
+    storedBackendRoute(async(_req,res)=>{res.json({auditLogs:await listStoredAuditLogs()});}));
+  app.put('/api/admin/pricing',requireAuth,requireRole('admin'),checkMfaStepUp,
+    storedBackendRoute(async(req,res)=>{
+      const pricing=await updateStoredPricing(req.userId!,current=>{
       const incoming = req.body?.pricing ?? {};
       const next = {
-        ...store.pricingConfig,
+        ...current,
         ...(typeof incoming.currency === 'string' && incoming.currency.trim()
           ? { currency: incoming.currency.trim().toUpperCase().slice(0, 6) }
           : {}),
@@ -3511,30 +3771,12 @@ async function startServer() {
           ? { gracePeriodDays: Math.max(0, Math.round(Number(incoming.gracePeriodDays))) }
           : {}),
       };
-      store.pricingConfig = next;
-      appendAuditLog(store, {
-        actorUserId: actor.id,
-        actorEmail: actor.email,
-        actorRole: 'admin',
-        eventType: 'ADMIN_PRICING_UPDATED',
-        severity: 'warning',
-        summary: 'Administrator updated subscription pricing configuration',
-        details: `Currency ${next.currency}; Indiv Monthly ${next.individualMonthlyPrice}; Extra Device Fee ${next.extraDeviceChangeFee}`,
+        return next;
       });
-      saveStore(store);
-      res.json({ pricing: next });
-    },
-  );
-
-  // Admin: Create Support Staff or Admin Account (MFA step-up required)
-  app.post(
-    '/api/admin/staff',
-    requireAuth,
-    requireRole('admin'),
-    checkMfaStepUp,
-    (req: AuthedRequest, res) => {
-      const store = ensureStore();
-      const actor = store.users.find((u) => u.id === req.userId)!;
+      res.json({pricing});
+    }));
+  app.post('/api/admin/staff',requireAuth,requireRole('admin'),checkMfaStepUp,
+    storedBackendRoute(async(req,res)=>{
       const emailRaw = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
       const fullName = typeof req.body?.fullName === 'string' ? req.body.fullName.trim() : '';
       const password = typeof req.body?.password === 'string' ? req.body.password : '';
@@ -3547,10 +3789,6 @@ async function startServer() {
       const pwErr = validatePasswordStrength(password);
       if (pwErr) {
         res.status(400).json({ error: pwErr });
-        return;
-      }
-      if (store.users.some((u) => u.email === emailRaw)) {
-        res.status(409).json({ error: 'Account with this email already exists.' });
         return;
       }
 
@@ -3595,310 +3833,60 @@ async function startServer() {
         createdAt: now,
         lastLoginAt: null,
       };
-      store.users.push(staffUser);
-      store.userRoles.push({
-        userId: staffId,
-        role,
-        assignedBy: actor.id,
-        assignedAt: now,
-      });
-      if (role === 'support_staff') {
-        store.supportAgents.push({ userId: staffId, email: emailRaw, fullName, active: true });
-      }
-      appendAuditLog(store, {
-        actorUserId: actor.id,
-        actorEmail: actor.email,
-        actorRole: 'admin',
-        eventType: 'ADMIN_CREATED_STAFF_ACCOUNT',
-        severity: 'warning',
-        summary: `Created ${role} account for ${emailRaw}`,
-        details: `Assigned by admin ${actor.email}`,
-      });
-      saveStore(store);
-      res.status(201).json({ user: buildPublicUser(store, staffUser) });
-    },
-  );
+      const user=await createStoredStaff(req.userId!,staffUser);
+      res.status(201).json({user});
+    }));
+  app.post('/api/admin/devices/:userId/override-reset',requireAuth,requireRole('admin'),checkMfaStepUp,
+    storedBackendRoute(async(req,res)=>{
+      res.json({ok:true,user:await resetStoredDevice(req.userId!,String(req.params.userId))});
+    }));
+  app.post('/api/admin/users/:userId/status',requireAuth,requireRole('admin'),checkMfaStepUp,
+    storedBackendRoute(async(req,res)=>{
+      const status=req.body?.status;
+      if(status!=='active'&&status!=='suspended'&&status!=='locked')throw new BackendMigrationError(400,'Status must be active, suspended, or locked.');
+      res.json({user:await setStoredUserStatus(req.userId!,String(req.params.userId),status)});
+    }));
+  app.post('/api/admin/companies/:companyId/seats',requireAuth,requireRole('admin'),checkMfaStepUp,
+    storedBackendRoute(async(req,res)=>{
+      res.json({company:await adjustStoredCompanySeats(req.userId!,String(req.params.companyId),Number(req.body?.seatLimit))});
+    }));
 
-  // Admin: Override / Reset Registered Device (MFA step-up required)
-  app.post(
-    '/api/admin/devices/:userId/override-reset',
-    requireAuth,
-    requireRole('admin'),
-    checkMfaStepUp,
-    (req: AuthedRequest, res) => {
-      const store = ensureStore();
-      const actor = store.users.find((u) => u.id === req.userId)!;
-      const targetUser = store.users.find((u) => u.id === req.params.userId);
-      if (!targetUser) {
-        res.status(404).json({ error: 'Target user not found.' });
-        return;
-      }
-      const now = new Date().toISOString();
-      const oldDev = store.registeredDevices.find(
-        (d) => d.userId === targetUser.id && d.status === 'active',
-      );
-      if (oldDev) {
-        oldDev.status = 'revoked';
-        oldDev.revokedAt = now;
-      }
-      for (const s of store.sessions) {
-        if (s.userId === targetUser.id && s.active) {
-          s.active = false;
-          s.revokedReason = 'admin_device_override';
-        }
-      }
-      store.deviceChangeHistory.push({
-        id: `dch_${crypto.randomUUID()}`,
-        userId: targetUser.id,
-        previousDeviceId: oldDev?.id ?? null,
-        previousDeviceName: oldDev?.deviceName ?? 'None',
-        newDeviceId: 'pending_user_re_registration',
-        newDeviceName: 'Reset by Administrator (Ready for next registration)',
-        changeDate: now,
-        billingMonthKey: getMonthKeyInTimezone(targetUser.billingTimezone),
-        reason: 'admin_override',
-        isFree: true,
-        feePaid: 0,
-        currency: store.pricingConfig.currency,
-        paymentReference: null,
-        adminOverrideByUserId: actor.id,
-      });
-      dispatchNotification(store, {
-        userId: targetUser.id,
-        recipientEmail: targetUser.email,
-        category: 'security_alert',
-        subject: 'Administrator reset your registered device',
-        bodyPreview: `An administrator cleared your registered device on ${new Date().toUTCString()}. You can register your next device on sign-in.`,
-      });
-      appendAuditLog(store, {
-        actorUserId: actor.id,
-        actorEmail: actor.email,
-        actorRole: 'admin',
-        eventType: 'ADMIN_DEVICE_OVERRIDE_RESET',
-        severity: 'warning',
-        summary: `Administrator reset registered device for ${targetUser.email}`,
-        details: `Previous device: ${oldDev?.deviceName ?? 'None'}`,
-      });
-      saveStore(store);
-      res.json({ ok: true, user: buildPublicUser(store, targetUser) });
-    },
-  );
-
-  app.post(
-    '/api/admin/users/:userId/status',
-    requireAuth,
-    requireRole('admin'),
-    checkMfaStepUp,
-    (req: AuthedRequest, res) => {
-      const store = ensureStore();
-      const actor = store.users.find((u) => u.id === req.userId)!;
-      const targetUser = store.users.find((u) => u.id === req.params.userId);
-      if (!targetUser) {
-        res.status(404).json({ error: 'User not found.' });
-        return;
-      }
-      const nextStatus = req.body?.status;
-      if (nextStatus !== 'active' && nextStatus !== 'suspended' && nextStatus !== 'locked') {
-        res.status(400).json({ error: 'Status must be active, suspended, or locked.' });
-        return;
-      }
-      targetUser.status = nextStatus;
-      if (nextStatus !== 'active') {
-        for (const s of store.sessions) {
-          if (s.userId === targetUser.id && s.active) {
-            s.active = false;
-            s.revokedReason = `admin_status_${nextStatus}`;
-          }
-        }
-      }
-      appendAuditLog(store, {
-        actorUserId: actor.id,
-        actorEmail: actor.email,
-        actorRole: 'admin',
-        eventType: 'ADMIN_USER_STATUS_CHANGED',
-        severity: 'warning',
-        summary: `Set ${targetUser.email} status to ${nextStatus}`,
-        details: `Updated by ${actor.email}`,
-      });
-      saveStore(store);
-      res.json({ user: buildPublicUser(store, targetUser) });
-    },
-  );
-
-  // Admin: Adjust company seats directly (MFA step-up required)
-  app.post(
-    '/api/admin/companies/:companyId/seats',
-    requireAuth,
-    requireRole('admin'),
-    checkMfaStepUp,
-    (req: AuthedRequest, res) => {
-      const store = ensureStore();
-      const actor = store.users.find((u) => u.id === req.userId)!;
-      const company = store.companies.find((c) => c.id === req.params.companyId);
-      if (!company) {
-        res.status(404).json({ error: 'Company not found.' });
-        return;
-      }
-      const seatLimit = Math.max(1, Math.round(Number(req.body?.seatLimit) || company.seatLimit));
-      syncCompanySeatsAndLicences(store, company, seatLimit);
-      appendAuditLog(store, {
-        actorUserId: actor.id,
-        actorEmail: actor.email,
-        actorRole: 'admin',
-        eventType: 'ADMIN_COMPANY_SEATS_UPDATED',
-        severity: 'warning',
-        summary: `Updated ${company.name} seat limit to ${seatLimit}`,
-        details: `Updated by ${actor.email}`,
-      });
-      saveStore(store);
-      res.json({ company: buildCompanySummary(store, company.id) });
-    },
-  );
-
-  // Existing Company Details, Palettes, Projects (Preserved + Expiry-Safe)
-  app.put('/api/company', requireAuth, (req: AuthedRequest, res) => {
-    const store = ensureStore();
-    const user = store.users.find((u) => u.id === req.userId);
-    if (!user) {
-      res.status(401).json({ error: 'Account not found.' });
-      return;
-    }
-    try {
-      const logoDataUrl =
-        req.body?.logoDataUrl !== undefined
-          ? validateLogoDataUrl(req.body.logoDataUrl)
-          : user.company.logoDataUrl;
-
-      user.company = {
-        organisationName:
-          typeof req.body?.organisationName === 'string'
-            ? req.body.organisationName.trim().slice(0, 140)
-            : user.company.organisationName,
-        details:
-          typeof req.body?.details === 'string'
-            ? req.body.details.trim().slice(0, 500)
-            : user.company.details,
-        phone:
-          typeof req.body?.phone === 'string'
-            ? req.body.phone.trim().slice(0, 60)
-            : user.company.phone,
-        email:
-          typeof req.body?.email === 'string'
-            ? req.body.email.trim().slice(0, 120)
-            : user.company.email,
-        logoDataUrl,
-      };
-      saveStore(store);
-      res.json({ company: user.company, user: buildPublicUser(store, user) });
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid company details' });
-    }
-  });
-
-  app.get('/api/palettes', requireAuth, (req: AuthedRequest, res) => {
-    const store = ensureStore();
-    const colors = store.customPalettes[req.userId!] ?? null;
-    res.json({ colors });
-  });
-
-  app.put('/api/palettes', requireAuth, (req: AuthedRequest, res) => {
-    const store = ensureStore();
-    const incoming = req.body?.colors;
-    if (!Array.isArray(incoming)) {
-      res.status(400).json({ error: 'Expected colors array' });
-      return;
-    }
-    store.customPalettes[req.userId!] = incoming;
-    saveStore(store);
-    res.json({ ok: true, count: incoming.length });
-  });
-
-  app.get('/api/projects', requireAuth, (req: AuthedRequest, res) => {
-    const store = ensureStore();
-    // Always preserve & return customer's saved projects (even if subscription expired!)
-    const list = store.projects
-      .filter((p) => p.userId === req.userId)
-      .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())
-      .map((p) => p.data);
-    res.json({ projects: list });
-  });
-
-  app.post('/api/projects', requireAuth, (req: AuthedRequest, res) => {
-    const store = ensureStore();
-    const user = store.users.find((u) => u.id === req.userId);
-    if (!user) {
-      res.status(401).json({ error: 'Account not found.' });
-      return;
-    }
-
-    const projectData = req.body?.project;
-    if (!projectData || typeof projectData !== 'object' || typeof projectData.id !== 'string') {
-      res.status(400).json({ error: 'Invalid project payload.' });
-      return;
-    }
-
-    const existingIdx = store.projects.findIndex(
-      (p) => p.userId === user.id && p.id === projectData.id,
-    );
-    const existingCount = store.projects.filter((p) => p.userId === user.id).length;
-    const subState = getEffectiveSubscriptionForUser(store, user);
-
-    if (
-      existingIdx === -1 &&
-      (subState.plan === 'free' || subState.status === 'expired' || subState.status === 'cancelled') &&
-      existingCount >= 1
-    ) {
-      res.status(402).json({
-        code: subState.status === 'expired' ? 'SUBSCRIPTION_EXPIRED' : 'SUBSCRIPTION_REQUIRED',
-        error:
-          subState.status === 'expired'
-            ? 'Your subscription has expired. All existing saved projects are preserved — please renew to save additional projects.'
-            : 'Your 1 free trial project is already saved. Subscribe Monthly or Annually to create and save unlimited projects.',
-      });
-      return;
-    }
-
-    const nowIso = new Date().toISOString();
-    const normalized = { ...projectData, updatedAt: nowIso };
-    if (existingIdx >= 0) {
-      store.projects[existingIdx] = {
-        id: projectData.id,
-        userId: user.id,
-        companyId: user.companyId,
-        data: normalized,
-        updatedAt: nowIso,
-      };
-    } else {
-      store.projects.push({
-        id: projectData.id,
-        userId: user.id,
-        companyId: user.companyId,
-        data: normalized,
-        updatedAt: nowIso,
-      });
-    }
-
-    saveStore(store);
-    res.json({
-      project: normalized,
-      user: buildPublicUser(store, user),
-    });
-  });
-
-  app.delete('/api/projects/:id', requireAuth, (req: AuthedRequest, res) => {
-    const store = ensureStore();
-    const user = store.users.find((u) => u.id === req.userId);
-    if (!user) {
-      res.status(401).json({ error: 'Account not found.' });
-      return;
-    }
-    const targetId = req.params.id;
-    store.projects = store.projects.filter(
-      (p) => !(p.userId === user.id && p.id === targetId),
-    );
-    saveStore(store);
-    res.json({ ok: true, user: buildPublicUser(store, user) });
-  });
+  // Per-user Firestore profile, palettes and projects; expired projects remain readable.
+  app.put('/api/company',requireAuth,storedBackendRoute(async(req,res)=>{
+    const input=req.body??{};
+    let validatedLogo:string|null|undefined;
+    try { if(input.logoDataUrl!==undefined)validatedLogo=validateLogoDataUrl(input.logoDataUrl); }
+    catch(err){throw new BackendMigrationError(400,err instanceof Error?err.message:'Invalid logo format');}
+    const result=await updateStoredCompanyProfile(req.userId!,profile=>({
+      organisationName:typeof input.organisationName==='string'?input.organisationName.trim().slice(0,140):profile.organisationName,
+      details:typeof input.details==='string'?input.details.trim().slice(0,500):profile.details,
+      phone:typeof input.phone==='string'?input.phone.trim().slice(0,60):profile.phone,
+      email:typeof input.email==='string'?input.email.trim().slice(0,120):profile.email,
+      logoDataUrl:validatedLogo===undefined?profile.logoDataUrl:validatedLogo,
+    }));
+    res.json(result);
+  }));
+  app.get('/api/palettes',requireAuth,storedBackendRoute(async(req,res)=>{
+    res.json({colors:await readStoredPalette(req.userId!)});
+  }));
+  app.put('/api/palettes',requireAuth,storedBackendRoute(async(req,res)=>{
+    const colors=req.body?.colors;
+    if(!Array.isArray(colors))throw new BackendMigrationError(400,'Expected colors array');
+    await writeStoredPalette(req.userId!,colors);
+    res.json({ok:true,count:colors.length});
+  }));
+  app.get('/api/projects',requireAuth,storedBackendRoute(async(req,res)=>{
+    res.json({projects:await listStoredProjects(req.userId!)});
+  }));
+  app.post('/api/projects',requireAuth,storedBackendRoute(async(req,res)=>{
+    const project=req.body?.project;
+    if(!project||typeof project!=='object'||Array.isArray(project)||typeof project.id!=='string')
+      throw new BackendMigrationError(400,'Invalid project payload.');
+    res.json(await saveStoredProject(req.userId!,project));
+  }));
+  app.delete('/api/projects/:id',requireAuth,storedBackendRoute(async(req,res)=>{
+    res.json({ok:true,user:await deleteStoredProject(req.userId!,String(req.params.id))});
+  }));
 
   // Backwards-compatible subscription activation route -> creates pending payment + requires webhook in real flow,
   // or returns payment checkout required message cleanly so unverified clicks never bypass billing.
@@ -3910,29 +3898,18 @@ async function startServer() {
     });
   });
 
-  // Admin utility for verifying expiry/grace simulation during QA (non-prod only or Admin MFA)
-  if (IS_NON_PROD) {
-    app.post('/api/admin/test/expire-subscription', requireAuth, requireRole('admin'), (req, res) => {
-      const targetUserId = typeof req.body?.userId === 'string' ? req.body.userId : '';
-      const daysPastExpiry = Number(req.body?.daysPastExpiry) || 10;
-      const store = ensureStore();
-      const targetUser = store.users.find((u) => u.id === targetUserId);
-      if (!targetUser) {
-        res.status(404).json({ error: 'Target user not found.' });
-        return;
-      }
-      const pastIso = new Date(Date.now() - daysPastExpiry * 86_400_000).toISOString();
-      targetUser.subscription = {
-        plan: 'monthly',
-        status: 'active',
-        renewedAt: new Date(Date.now() - (30 + daysPastExpiry) * 86_400_000).toISOString(),
-        expiresAt: pastIso,
-        lastExpiryNoticeFor: null,
-      };
-      checkAndDispatchExpiryNotifications(store, targetUser);
-      saveStore(store);
-      res.json({ user: buildPublicUser(store, targetUser) });
-    });
+  // Non-production expiry simulation; MFA step-up required.
+  if(IS_NON_PROD){
+    app.post('/api/admin/test/expire-subscription',requireAuth,requireRole('admin'),checkMfaStepUp,
+      storedBackendRoute(async(req,res)=>{
+        const targetUserId=typeof req.body?.userId==='string'?req.body.userId:'';
+        const days=Number(req.body?.daysPastExpiry)||10;
+        if(!Number.isFinite(days)||days<0||days>36500)throw new BackendMigrationError(400,'Invalid expiry simulation interval.');
+        const user=await simulateStoredExpiry(req.userId!,targetUserId,days);
+        if(!user)throw new BackendMigrationError(404,'Target user not found.');
+        await checkAndDispatchStoredExpiryNotifications(user);
+        res.json({user:await buildStoredPublicUser(user)});
+      }));
   }
 
   const httpServer = http.createServer(app);
