@@ -439,6 +439,70 @@ export async function adjustStoredCompanySeats(actorId:string,companyId:string,r
   return buildStoredCompanySummary(companyId);
 }
 
+/**
+ * Administrator-granted service entitlement. Does not fabricate payment,
+ * webhook, revenue, or invoice records. Company subscriptions cover existing seats.
+ */
+export async function manuallyActivateStoredSubscription(actorId: string, params: {
+  targetType: 'user' | 'company';
+  targetId: string;
+  plan: 'monthly' | 'annual';
+  expiresOn: string;
+  reason: string;
+}): Promise<void> {
+  const {targetType, targetId, plan, expiresOn} = params;
+  const reason = params.reason.trim();
+  safeDocumentId(targetId);
+  if (targetType !== 'user' && targetType !== 'company') return error(400,'Invalid subscription target.');
+  if (plan !== 'monthly' && plan !== 'annual') return error(400,'Select Monthly or Annual.');
+  if (reason.length < 5 || reason.length > 300) return error(400,'Enter a reason or offline reference (5–300 characters).');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(expiresOn)) return error(400,'Select a valid expiry date.');
+  const expiry = new Date(expiresOn + 'T23:59:59.999Z');
+  if (!Number.isFinite(expiry.getTime()) || expiry.toISOString().slice(0,10) !== expiresOn ||
+      expiry.getTime() <= Date.now() || expiry.getTime() > Date.now() + 5*366*86400000) {
+    return error(400,'Expiry must be in the future and within five years.');
+  }
+  await transact(async tx => {
+    const {user:actor} = await activeActor(tx,actorId,['admin']);
+    const companyRef = targetType === 'company' ? refs.company(targetId) : null;
+    const companySnapshot = companyRef ? await tx.get(companyRef) : null;
+    if (companyRef && !companySnapshot?.exists) return error(404,'Company not found.');
+    const company = companySnapshot?.exists ? companySnapshot.data() as StoredCompany : null;
+    if (company && (company.id !== targetId || !company.ownerUserId)) return error(409,'Invalid company ownership record.');
+    const uid = company ? company.ownerUserId : targetId;
+    const target = await targetUser(tx,uid);
+    const [roleSnapshot, privateSnapshot] = await Promise.all([
+      tx.get(refs.userRole(uid)), tx.get(refs.userPrivateInfo(uid))
+    ]);
+    if (!privateSnapshot.exists) return error(409,'Incomplete server-managed customer account.');
+    const targetRole = effectiveRole(target.user,roleSnapshot);
+    if (targetRole !== 'client' && targetRole !== 'company_admin') return error(403,'Only customer subscriptions can be activated.');
+    if (target.user.status !== 'active' || target.user.emailVerified !== true) return error(409,'Customer account must be active and verified.');
+    if (company ? target.user.companyId !== company.id : !!target.user.companyId || target.user.accountType !== 'individual')
+      return error(409,'Use the company subscription action for company accounts.');
+    const existing = company ? company.subscription : target.user.subscription;
+    if (!existing) return error(409,'Subscription data is missing.');
+    const previousExpiry = Date.parse(existing.expiresAt || '');
+    if (existing.plan !== 'free' && Number.isFinite(previousExpiry) &&
+        previousExpiry > expiry.getTime()) return error(409,'The selected date would shorten an existing paid subscription.');
+    const now = nowIso();
+    const expiresAt = expiry.toISOString();
+    const subscription = {plan,status:'active',renewedAt:now,expiresAt,graceEndsAt:null,lastExpiryNoticeFor:null};
+    if (companyRef) tx.update(companyRef,{subscription,billingCycle:plan});
+    else tx.update(target.ref,{subscription});
+    const notification = refs.userNotifications(uid).doc();
+    tx.create(notification,{
+      id:notification.id,userId:uid,recipientEmail:target.user.email,channel:'in_app',
+      category:'subscription_manual',subject:'Subscription activated by administrator',
+      bodyPreview:`Your ${plan} subscription is active through ${expiresOn} (UTC).`,read:false,createdAt:now,
+    });
+    audit(tx,{actorUserId:actor.id,actorEmail:actor.email,actorRole:'admin',
+      eventType:'ADMIN_MANUAL_SUBSCRIPTION_ACTIVATED',severity:'warning',
+      summary:`Manually activated ${targetType} ${targetId}: ${plan} until ${expiresOn} UTC`,
+      details:`Previous: ${existing.plan}; expiry: ${existing.expiresAt ?? 'none'}. Reason/reference: ${reason}. No payment or invoice recorded.`},now);
+  });
+}
+
 // Server-managed account dashboard; direct Firebase Auth documents are deliberately not treated as password accounts.
 export async function storedAdminOverview(){
   const [usersDoc,companiesDoc,paymentsDoc,invoicesDoc,ticketsDoc,auditDoc,historyDoc,pricing]=await Promise.all([

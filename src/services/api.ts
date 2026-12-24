@@ -746,6 +746,18 @@ export async function apiAdminUpdateCompanySeats(
   });
 }
 
+export async function apiAdminManualSubscription(params: {
+  targetType: 'user' | 'company';
+  targetId: string;
+  plan: 'monthly' | 'annual';
+  expiresOn: string;
+  reason: string;
+}): Promise<{ok: boolean}> {
+  return request('/api/admin/subscriptions/manual-activate', {
+    method: 'POST', body: JSON.stringify(params),
+  });
+}
+
 // Existing Company, Projects & Palette APIs
 export async function apiUpdateCompany(
   company: Partial<CompanyProfile>,

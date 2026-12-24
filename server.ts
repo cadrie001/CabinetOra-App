@@ -58,7 +58,7 @@ import {
   BackendMigrationError, initializeStoredBackend, getStoredPricing, storedDeviceStatus, transferStoredDevice,
   storedCompanyDashboard, inviteStoredEmployee, buildStoredCompanySummary, changeStoredCompanyMember,
   storedAdminOverview, listStoredAuditLogs, updateStoredPricing, createStoredStaff, resetStoredDevice,
-  setStoredUserStatus, adjustStoredCompanySeats, updateStoredCompanyProfile, readStoredPalette, writeStoredPalette,
+  setStoredUserStatus, adjustStoredCompanySeats, manuallyActivateStoredSubscription, updateStoredCompanyProfile, readStoredPalette, writeStoredPalette,
   listStoredProjects, saveStoredProject, deleteStoredProject, simulateStoredExpiry,
 } from './server/remainingRepository.ts';
 import { GoogleLoginError, verifyGoogleIdentity, resolveGoogleAccount } from './server/googleAuthRepository.ts';
@@ -3918,6 +3918,18 @@ async function startServer() {
   app.post('/api/admin/companies/:companyId/seats',requireAuth,requireRole('admin'),checkMfaStepUp,
     storedBackendRoute(async(req,res)=>{
       res.json({company:await adjustStoredCompanySeats(req.userId!,String(req.params.companyId),Number(req.body?.seatLimit))});
+    }));
+
+  app.post('/api/admin/subscriptions/manual-activate', requireAuth, requireRole('admin'), checkMfaStepUp,
+    storedBackendRoute(async (req,res) => {
+      const { targetType, targetId, plan, expiresOn, reason } = req.body ?? {};
+      if ((targetType !== 'user' && targetType !== 'company') ||
+          typeof targetId !== 'string' || (plan !== 'monthly' && plan !== 'annual') ||
+          typeof expiresOn !== 'string' || typeof reason !== 'string') {
+        throw new BackendMigrationError(400,'Invalid manual subscription details.');
+      }
+      await manuallyActivateStoredSubscription(req.userId!,{targetType,targetId,plan,expiresOn,reason});
+      res.json({ok:true});
     }));
 
   // Per-user Firestore profile, palettes and projects; expired projects remain readable.

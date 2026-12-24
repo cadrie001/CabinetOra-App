@@ -21,6 +21,7 @@ import {
   apiAdminCreateStaff,
   apiAdminGetAuditLogs,
   apiAdminGetOverview,
+  apiAdminManualSubscription,
   apiAdminOverrideDeviceReset,
   apiAdminUpdateCompanySeats,
   apiAdminUpdatePricing,
@@ -110,6 +111,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout }
   const [staffEmail, setStaffEmail] = useState('');
   const [staffPassword, setStaffPassword] = useState('');
   const [staffRole, setStaffRole] = useState<'support_staff' | 'admin'>('support_staff');
+  const [manualTarget, setManualTarget] = useState<{type:'user'|'company'; id:string; label:string; currentExpiry:string|null} | null>(null);
+  const [manualPlan, setManualPlan] = useState<'monthly'|'annual'>('monthly');
+  const [manualExpiry, setManualExpiry] = useState('');
+  const [manualReason, setManualReason] = useState('');
+  const [manualBusy, setManualBusy] = useState(false);
+  const [manualError, setManualError] = useState<string|null>(null);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -321,6 +328,47 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout }
       void loadAll();
     } catch (err) {
       handleSensitiveError(err);
+    }
+  };
+
+  const suggestedManualExpiry = (plan:'monthly'|'annual', currentExpiry:string|null) => {
+    const base = Math.max(Date.now(), Date.parse(currentExpiry || '') || 0);
+    return new Date(base + (plan === 'annual' ? 365 : 30)*86400000).toISOString().slice(0,10);
+  };
+  const openManualSubscription = (target:NonNullable<typeof manualTarget>) => {
+    if (!mfaUnlocked) {
+      void handleRequestStepUp();
+      return;
+    }
+    setManualTarget(target);
+    setManualPlan('monthly');
+    setManualExpiry(suggestedManualExpiry('monthly', target.currentExpiry));
+    setManualReason('');
+    setManualError(null);
+  };
+  const handleManualSubscription = async (event:React.FormEvent) => {
+    event.preventDefault();
+    if (!manualTarget || manualBusy) return;
+    setManualBusy(true);
+    setManualError(null);
+    setError(null);
+    try {
+      await apiAdminManualSubscription({
+        targetType:manualTarget.type,targetId:manualTarget.id,plan:manualPlan,
+        expiresOn:manualExpiry,reason:manualReason,
+      });
+      setManualTarget(null);
+      setStatusMsg('Manual subscription activated. No gateway payment or invoice was recorded.');
+      await loadAll();
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'MFA_STEPUP_REQUIRED') {
+        setManualTarget(null);
+        handleSensitiveError(err);
+      } else {
+        setManualError(err instanceof Error ? err.message : 'Unable to activate subscription.');
+      }
+    } finally {
+      setManualBusy(false);
     }
   };
 
@@ -858,6 +906,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout }
                         </td>
                         <td className="py-2.5 px-3 font-mono text-[11px]">{u.status}</td>
                         <td className="py-2.5 px-3 text-right space-x-1.5 whitespace-nowrap">
+                          {u.accountType === 'individual' && u.role === 'client' && u.status === 'active' && u.emailVerified && (
+                            <button type="button"
+                              onClick={() => openManualSubscription({type:'user',id:u.id,label:u.email,currentExpiry:u.subscription.expiresAt})}
+                              className="px-2 py-1 rounded border border-blue-300 text-blue-700 dark:text-blue-300 text-[11px] cursor-pointer">
+                              Activate / Renew Plan
+                            </button>
+                          )}
                           {u.status !== 'active' && (
                             <button
                               type="button"
@@ -904,7 +959,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout }
                           {c.packageType.toUpperCase()} · {c.seatsUsed}/{c.seatLimit} seats used · Plan {c.subscription.plan} ({c.subscription.status})
                         </div>
                       </div>
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button type="button"
+                          onClick={() => openManualSubscription({type:'company',id:c.id,label:c.name,currentExpiry:c.subscription.expiresAt})}
+                          className="h-8 px-3 rounded-lg border border-blue-300 text-blue-700 dark:text-blue-300 text-xs font-semibold cursor-pointer">
+                          Activate / Renew Plan
+                        </button>
                         <button
                           type="button"
                           onClick={() => void handleAdjustSeats(c.id, c.seatLimit + 5)}
@@ -1092,6 +1152,37 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout }
           )}
         </main>
       </div>
+
+      {manualTarget && (
+        <div role="dialog" aria-modal="true" aria-label="Manual subscription activation" className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+          <form onSubmit={handleManualSubscription} className="w-full max-w-md max-h-[90vh] overflow-auto rounded-2xl bg-white dark:bg-[#111C2E] p-5 shadow-xl space-y-4">
+            <h2 className="font-bold">Activate / Renew Subscription</h2>
+            <p className="text-xs text-slate-500 break-words">{manualTarget.label}</p>
+            <label className="block text-xs font-semibold">Plan
+              <select value={manualPlan} disabled={manualBusy} onChange={e=>{
+                const plan=e.target.value as 'monthly'|'annual';
+                setManualPlan(plan);setManualExpiry(suggestedManualExpiry(plan,manualTarget.currentExpiry));
+              }} className="block w-full mt-1 border rounded-lg p-2 bg-white dark:bg-slate-800">
+                <option value="monthly">Monthly</option><option value="annual">Annual</option>
+              </select>
+            </label>
+            <label className="block text-xs font-semibold">Expiry date (end of day UTC)
+              <input type="date" required min={new Date().toISOString().slice(0,10)} value={manualExpiry} disabled={manualBusy}
+                onChange={e=>setManualExpiry(e.target.value)} className="block w-full mt-1 border rounded-lg p-2 bg-white dark:bg-slate-800"/>
+            </label>
+            <label className="block text-xs font-semibold">Offline payment reference or test access reason
+              <textarea required minLength={5} maxLength={300} value={manualReason} disabled={manualBusy} onChange={e=>setManualReason(e.target.value)}
+                placeholder="Test account, or reference for a separately verified offline payment" className="block w-full mt-1 border rounded-lg p-2 bg-white dark:bg-slate-800" rows={3}/>
+            </label>
+            <p className="text-xs text-slate-500">This grants access only. No gateway payment or invoice is created.{manualTarget.type==='company'?' Existing company seats and members are preserved; manage seat grants separately.':''}</p>
+            {manualError && <p role="alert" className="text-xs text-red-600 dark:text-red-300">{manualError}</p>}
+            <div className="flex justify-end gap-2">
+              <button type="button" disabled={manualBusy} onClick={()=>setManualTarget(null)} className="px-3 py-2 rounded-lg border text-xs">Cancel</button>
+              <button type="submit" disabled={manualBusy} className="px-3 py-2 rounded-lg bg-[#082D5B] text-white text-xs font-semibold disabled:opacity-50">{manualBusy?'Activating…':'Confirm Activation'}</button>
+            </div>
+          </form>
+        </div>
+      )}
 
       {totpModalOpen && (
         <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
