@@ -130,7 +130,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated, lockedP
         deviceName: d.deviceName,
         platform: d.platform,
       }),
-    );
+    ).catch((err: unknown) => {
+      setError(err instanceof Error ? err.message : 'Could not access device storage. Reopen the app.');
+    });
 
     const params = new URLSearchParams(window.location.search);
     const inv = params.get('inviteToken');
@@ -279,9 +281,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated, lockedP
         setStep('verify_email');
         if (res.emailSent) {
           setInfoMsg(`A 6-digit verification code has been emailed to ${res.email}.`);
-        } else if (res.emailConfigured === false && !res.sandboxVerificationCode) {
+        } else if (!res.sandboxVerificationCode) {
           setError(
-            'Account created, but live email transport (RESEND_API_KEY or SMTP) is not configured in server secrets yet.',
+            'Account created, but the verification email could not be delivered. Do not create another account. Tap Resend after email delivery is restored.',
           );
         } else {
           setInfoMsg(`A verification code has been issued for ${res.email}.`);
@@ -325,8 +327,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated, lockedP
         setInfoMsg('Your email is already verified. Register this device to continue.');
       } else if (res.emailSent) {
         setInfoMsg(`A fresh 6-digit verification code was sent to ${email.trim()}.`);
-      } else if (res.emailConfigured === false && !res.sandboxVerificationCode) {
-        setError('Live email transport (RESEND_API_KEY or SMTP) is not configured in server secrets.');
+      } else if (!res.sandboxVerificationCode) {
+        setError('The verification email could not be delivered. Please try again later or contact support.');
       } else {
         setInfoMsg('A fresh 6-digit verification code was issued.');
       }
@@ -915,7 +917,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated, lockedP
                 >
                   <span>
                     {loading
-                      ? 'Authenticating...'
+                      ? (mode === 'register' && loginRole === 'client' ? 'Creating account…' : 'Authenticating…')
                       : mode === 'register' && loginRole === 'client'
                         ? 'Create Account & Verify Email'
                         : `Sign In${

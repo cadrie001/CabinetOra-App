@@ -21,7 +21,7 @@ import {
   UserRole,
 } from '../types';
 import { Capacitor } from '@capacitor/core';
-import { getDeviceIdentityPayload } from './deviceIdentity';
+import { getDeviceIdentityPayload as resolveDeviceIdentityPayload } from './deviceIdentity';
 
 function normalizeApiBaseUrl(raw: string | undefined): string {
   const trimmed = (raw ?? '').trim().replace(/^['"]|['"]$/g, '').replace(/\/+$/, '');
@@ -90,6 +90,15 @@ export function getAdminMfaToken(): string | null {
   return memoryMfaToken;
 }
 
+async function getDeviceIdentityPayload() {
+  try {
+    return await resolveDeviceIdentityPayload();
+  } catch (err) {
+    throw new ApiError(err instanceof Error ? err.message : 'Device storage unavailable. Reopen the app and try again.',
+      503, 'DEVICE_STORAGE_UNAVAILABLE');
+  }
+}
+
 async function request<T>(
   path: string,
   options: RequestInit = {},
@@ -111,20 +120,56 @@ async function request<T>(
     headers.set('X-Mfa-Token', memoryMfaToken);
   }
 
-  const dev = await getDeviceIdentityPayload();
-  headers.set('X-Device-Id', dev.installationId);
-  headers.set('X-Device-Name', dev.deviceName);
-  headers.set('X-Device-Platform', dev.platform);
+  // These public onboarding routes neither issue a session nor register a device.
+  // They must not depend on an installation ID before account verification.
+  const noDeviceRequired = !memoryToken && (
+    path === '/api/auth/register' ||
+    path === '/api/auth/resend-verification' ||
+    path === '/api/auth/verify-email' ||
+    path === '/api/auth/admin/bootstrap-status'
+  );
+  if (!noDeviceRequired) {
+    const dev = await getDeviceIdentityPayload();
+    headers.set('X-Device-Id', dev.installationId);
+    headers.set('X-Device-Name', dev.deviceName);
+    headers.set('X-Device-Platform', dev.platform);
+  }
 
   const targetUrl = resolveApiUrl(path);
 
-  const res = await fetch(targetUrl, {
-    ...options,
-    headers,
-    ...(cloudShellPreview ? { redirect: 'error' as const } : {}),
-  });
-
-  const payload = await res.json().catch(() => ({}));
+  // Render's free instance may need time to wake. Auth requests must still finish
+  // or give the user an actionable error instead of hanging forever.
+  const isOnboarding = path.startsWith('/api/auth/') || path.startsWith('/api/devices/');
+  const controller = isOnboarding && !options.signal ? new AbortController() : null;
+  const timeout = controller ? setTimeout(() => controller.abort(), 90_000) : undefined;
+  let res: Response;
+  let payload: any;
+  try {
+    res = await fetch(targetUrl, {
+      ...options,
+      headers,
+      ...(cloudShellPreview ? { redirect: 'error' as const } : {}),
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    try {
+      payload = await res.json();
+    } catch (err) {
+      if (controller?.signal.aborted) throw err;
+      if (res.ok && isOnboarding) {
+        throw new ApiError('CabinetOra received an unexpected server response. Reopen the app and try again.', 502, 'INVALID_AUTH_RESPONSE');
+      }
+      payload = {};
+    }
+  } catch (err) {
+    if (controller?.signal.aborted) {
+      throw new ApiError('CabinetOra did not receive a response in time. If you created an account, check your email or use Sign In and Resend before trying to register again.', 504, 'AUTH_REQUEST_TIMEOUT');
+    }
+    if (err instanceof ApiError) throw err;
+    if (isOnboarding) throw new ApiError('Could not connect to CabinetOra. Check your internet connection and try again.', 503, 'AUTH_NETWORK_ERROR');
+    throw err;
+  } finally {
+    if (timeout !== undefined) clearTimeout(timeout);
+  }
   if (!res.ok) {
     const fallbackMessage =
       res.status === 403

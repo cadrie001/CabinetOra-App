@@ -12,6 +12,18 @@ export interface DeviceIdentityPayload {
 }
 
 let cachedIdentity: DeviceIdentityPayload | null = null;
+let pendingIdentity: Promise<DeviceIdentityPayload> | null = null;
+const FALLBACK_KEY = 'builtin_device_install_id';
+function storageError(): Error {
+  return new Error('CabinetOra could not access stable device storage. Close and reopen the app, then try again. Do not uninstall or clear app data.');
+}
+function bounded<T>(task: Promise<T>, ms = 5000): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(storageError()), ms);
+    task.then(value => { clearTimeout(timer); resolve(value); },
+      err => { clearTimeout(timer); reject(err); });
+  });
+}
 
 function detectDeviceName(): { deviceName: string; platform: string } {
   if (Capacitor.isNativePlatform()) {
@@ -51,16 +63,19 @@ function detectDeviceName(): { deviceName: string; platform: string } {
   };
 }
 
-function readLocalFallbackId(): string {
+function readLocalFallbackId(): string | null {
   try {
-    const key = 'builtin_device_install_id';
-    const existing = localStorage.getItem(key);
-    if (existing) return existing;
-    const created = `inst_${crypto.randomUUID()}`;
-    localStorage.setItem(key, created);
-    return created;
+    return localStorage.getItem(FALLBACK_KEY) || null;
   } catch {
-    return `inst_${crypto.randomUUID()}`;
+    return null;
+  }
+}
+function saveLocalFallbackId(id: string): boolean {
+  try {
+    localStorage.setItem(FALLBACK_KEY, id);
+    return localStorage.getItem(FALLBACK_KEY) === id;
+  } catch {
+    return false;
   }
 }
 
@@ -85,65 +100,94 @@ async function generateDeviceKeyPair(): Promise<{
 function openDeviceDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, 1);
+    let settled = false;
+    const fail = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(storageError());
+    };
+    const timer = setTimeout(fail, 5000);
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains(STORE_NAME)) {
         db.createObjectStore(STORE_NAME);
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    req.onsuccess = () => {
+      if (settled) { req.result.close(); return; }
+      settled = true;
+      clearTimeout(timer);
+      resolve(req.result);
+    };
+    req.onerror = fail;
+    req.onblocked = fail;
   });
 }
 
-export async function getDeviceIdentityPayload(): Promise<DeviceIdentityPayload> {
-  if (cachedIdentity) return cachedIdentity;
+async function resolveDeviceIdentity(): Promise<DeviceIdentityPayload> {
   const { deviceName, platform } = detectDeviceName();
-
+  let fallbackId = readLocalFallbackId();
+  let db: IDBDatabase | undefined;
   try {
-    const db = await openDeviceDb();
-    const existing = await new Promise<{
+    db = await openDeviceDb();
+    const handle = db;
+    const existing = await bounded(new Promise<{
       installationId: string;
       publicKeyJwk: JsonWebKey | null;
-    } | null>((resolve) => {
-      const tx = db.transaction(STORE_NAME, 'readonly');
+    } | null>((resolve, reject) => {
+      const tx = handle.transaction(STORE_NAME, 'readonly');
       const getReq = tx.objectStore(STORE_NAME).get(RECORD_KEY);
       getReq.onsuccess = () => resolve(getReq.result ?? null);
-      getReq.onerror = () => resolve(null);
-    });
+      getReq.onerror = () => reject(storageError());
+      tx.onabort = () => reject(storageError());
+    }));
 
     if (existing?.installationId) {
-      cachedIdentity = {
-        installationId: existing.installationId,
-        deviceName,
-        platform,
-        publicKeyJwk: existing.publicKeyJwk ?? null,
-      };
-      return cachedIdentity;
+      // Keep the original installation ID; sync the backup, never rotate it.
+      saveLocalFallbackId(existing.installationId);
+      return { installationId: existing.installationId, deviceName, platform,
+        publicKeyJwk: existing.publicKeyJwk ?? null };
     }
+    if (existing) throw storageError();
 
-    const installationId = readLocalFallbackId();
-    const { publicKeyJwk, privateKey } = await generateDeviceKeyPair();
-
-    await new Promise<void>((resolve) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).put(
-        { installationId, publicKeyJwk, privateKey },
-        RECORD_KEY,
-      );
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-    });
-
-    cachedIdentity = { installationId, deviceName, platform, publicKeyJwk };
-    return cachedIdentity;
+    // It is safe to initialize a new identity only after a successful empty read.
+    const installationId = fallbackId || `inst_${crypto.randomUUID()}`;
+    if (saveLocalFallbackId(installationId)) fallbackId = installationId;
+    const { publicKeyJwk, privateKey } = await bounded(generateDeviceKeyPair()).catch(
+      () => ({ publicKeyJwk: null, privateKey: null }),
+    );
+    let stored = false;
+    try {
+      await bounded(new Promise<void>((resolve, reject) => {
+        const tx = handle.transaction(STORE_NAME, 'readwrite');
+        tx.objectStore(STORE_NAME).put({ installationId, publicKeyJwk, privateKey }, RECORD_KEY);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(storageError());
+        tx.onabort = () => reject(storageError());
+      }));
+      stored = true;
+    } catch {
+      // A stable existing local-storage backup is sufficient for this installation.
+    }
+    if (!stored && fallbackId !== installationId) throw storageError();
+    return { installationId, deviceName, platform, publicKeyJwk: stored ? publicKeyJwk : null };
   } catch {
-    cachedIdentity = {
-      installationId: readLocalFallbackId(),
-      deviceName,
-      platform,
-      publicKeyJwk: null,
-    };
-    return cachedIdentity;
+    // Never mint an ephemeral new ID just because existing storage could not be read.
+    if (fallbackId) return { installationId: fallbackId, deviceName, platform, publicKeyJwk: null };
+    throw storageError();
+  } finally {
+    db?.close();
   }
+}
+
+export function getDeviceIdentityPayload(): Promise<DeviceIdentityPayload> {
+  if (cachedIdentity) return Promise.resolve(cachedIdentity);
+  if (!pendingIdentity) {
+    // Concurrent API calls and the auth-page initialization share one identity.
+    pendingIdentity = resolveDeviceIdentity()
+      .then(identity => { cachedIdentity = identity; return identity; })
+      .finally(() => { pendingIdentity = null; });
+  }
+  return pendingIdentity;
 }

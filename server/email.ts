@@ -84,6 +84,7 @@ export async function sendTransactionalEmail(params: {
     try {
       const resp = await fetch('https://api.resend.com/emails', {
         method: 'POST',
+        signal: AbortSignal.timeout(15_000),
         headers: {
           Authorization: `Bearer ${resendKey}`,
           'Content-Type': 'application/json',
@@ -128,6 +129,10 @@ export async function sendTransactionalEmail(params: {
         host: smtpHost,
         port,
         secure,
+        connectionTimeout: 15_000,
+        greetingTimeout: 15_000,
+        socketTimeout: 20_000,
+        dnsTimeout: 10_000,
         auth: {
           user: smtpUser,
           pass: smtpPass,
