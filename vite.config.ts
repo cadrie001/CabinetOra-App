@@ -44,11 +44,11 @@ export default defineConfig(() => {
       },
       VitePWA({
         registerType: 'autoUpdate',
-        includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
+        includeAssets: ['favicon-v2.png', 'apple-touch-icon-v2.png', 'pwa-192x192-v2.png', 'pwa-512x512-v2.png', 'pwa-maskable-512x512-v2.png'],
         manifest: {
           id: '/',
-          name: 'CABINETORA',
-          short_name: 'CABINETORA',
+          name: 'CabinetOra',
+          short_name: 'CabinetOra',
           description: 'Cabinet Design & Manufacturing Software — 2D/3D cabinet design, cutting lists, material calculations & board optimisation.',
           theme_color: '#082D5B',
           background_color: '#F5F7FA',
@@ -57,19 +57,19 @@ export default defineConfig(() => {
           scope: '/',
           icons: [
             {
-              src: '/pwa-192x192.png',
+              src: '/pwa-192x192-v2.png',
               sizes: '192x192',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/pwa-512x512.png',
+              src: '/pwa-512x512-v2.png',
               sizes: '512x512',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/pwa-maskable-512x512.png',
+              src: '/pwa-maskable-512x512-v2.png',
               sizes: '512x512',
               type: 'image/png',
               purpose: 'maskable',
