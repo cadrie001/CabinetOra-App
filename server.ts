@@ -35,6 +35,7 @@ import {
   createStoredUserWithCompany,
   firestoreRefs,
   getActiveStoredDevice,
+  getStoredActiveDeviceById,
   getStoredSession,
   getStoredUser,
   getStoredUserByEmail,
@@ -57,7 +58,7 @@ import {
 import {
   BackendMigrationError, initializeStoredBackend, getStoredPricing, storedDeviceStatus, transferStoredDevice,
   storedCompanyDashboard, inviteStoredEmployee, buildStoredCompanySummary, changeStoredCompanyMember,
-  storedAdminOverview, listStoredAuditLogs, updateStoredPricing, createStoredStaff, resetStoredDevice,
+  storedAdminOverview, listStoredAuditLogs, updateStoredPricing, createStoredStaff, resetStoredDevice, revokeOwnStoredAdminDevice,
   setStoredUserStatus, adjustStoredCompanySeats, manuallyActivateStoredSubscription, updateStoredCompanyProfile, readStoredPalette, writeStoredPalette,
   listStoredProjects, saveStoredProject, deleteStoredProject, simulateStoredExpiry,
 } from './server/remainingRepository.ts';
@@ -340,7 +341,14 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
 
     const effectiveRole = await getStoredUserRole(user.id, user.role);
     const incomingDevice = extractDeviceFromReq(req);
-    const activeDevice = await getActiveStoredDevice(user.id);
+    if (effectiveRole === 'admin' && (session.role !== 'admin' || decoded.role !== 'admin' ||
+        !session.deviceId || !session.installationId || !incomingDevice.installationId)) {
+      res.status(401).json({ error: 'Administrator device authentication required. Please sign in again.' });
+      return;
+    }
+    const activeDevice = effectiveRole === 'admin'
+      ? await getStoredActiveDeviceById(user.id, session.deviceId!)
+      : await getActiveStoredDevice(user.id, effectiveRole);
 
     if (
       activeDevice &&
@@ -1054,7 +1062,7 @@ async function startServer() {
       }
 
       if (user.emailVerified && user.status === 'active') {
-        const activeDevice = await getActiveStoredDevice(user.id);
+        const activeDevice = await getActiveStoredDevice(user.id, await getStoredUserRole(user.id, user.role));
         res.json({ verified: true, requiresDeviceRegistration: !activeDevice });
         return;
       }
@@ -1090,7 +1098,7 @@ async function startServer() {
         return;
       }
       if (result === 'already_verified') {
-        const activeDevice = await getActiveStoredDevice(user.id);
+        const activeDevice = await getActiveStoredDevice(user.id, await getStoredUserRole(user.id, user.role));
         res.json({ verified: true, requiresDeviceRegistration: !activeDevice });
         return;
       }
@@ -1107,7 +1115,7 @@ async function startServer() {
         text: `Welcome ${user.fullName}!\n\nEmail: ${user.email}\nAccount Type: ${user.accountType}\nPlan: ${pkgLabel}\nLogin: ${baseAppUrl}\n\nOne-time password setup/reset link (expires in 24h): ${baseAppUrl}?resetToken=${oneTimeResetToken}\n\nNote: Passwords are never transmitted by email.`,
       });
 
-      const activeDevice = await getActiveStoredDevice(user.id);
+      const activeDevice = await getActiveStoredDevice(user.id, await getStoredUserRole(user.id, user.role));
       res.json({
         verified: true,
         requiresDeviceRegistration: !activeDevice,
@@ -1509,7 +1517,7 @@ async function startServer() {
       }
 
       await clearStoredLoginFailures(user.id);
-      clearRateLimit(rateKey);
+
 
       if (!user.emailVerified || user.status === 'pending_verification') {
         res.status(403).json({
@@ -1621,46 +1629,49 @@ async function startServer() {
         }
       }
 
+      clearRateLimit(rateKey);
       if (!devInfo.installationId) {
         res.status(400).json({ error: 'Device installation identifier is required.' });
         return;
       }
 
-      const activeDevice = await getActiveStoredDevice(user.id);
-      if (!activeDevice) {
-        if (actualRole === 'admin' && req.body?.registerDeviceIfNone) {
-          const now = new Date().toISOString();
-          const device: StoredDevice = {
-            id: `dev_${crypto.randomUUID()}`, userId: user.id,
-            installationId: devInfo.installationId, deviceName: devInfo.deviceName,
-            platformLabel: devInfo.platform, hasHardwareKey: Boolean(devInfo.publicKeyJwk),
-            hasPasskey: false, publicKeyJwk: devInfo.publicKeyJwk,
-            status: 'active', activatedAt: now, lastActiveAt: now,
-          };
-          const sessionId = `sess_${crypto.randomUUID()}`;
-          const token = signSessionToken(sessionId, user.id, actualRole);
-          const session: StoredSession = {
-            id: sessionId, userId: user.id, role: actualRole, deviceId: device.id,
-            installationId: device.installationId, tokenHash: hashOpaqueToken(token),
-            active: true, createdAt: now, lastSeenAt: now,
-            expiresAt: new Date(Date.now() + 30 * 86_400_000).toISOString(),
-          };
-          const registration = await registerStoredDevice({
-            uid: user.id, role: actualRole, device, session,
+      if (actualRole === 'admin') {
+        const now = new Date().toISOString();
+        const device: StoredDevice = {
+          id: `dev_${crypto.randomUUID()}`, userId: user.id,
+          installationId: devInfo.installationId, deviceName: devInfo.deviceName,
+          platformLabel: devInfo.platform, hasHardwareKey: Boolean(devInfo.publicKeyJwk),
+          hasPasskey: false, publicKeyJwk: devInfo.publicKeyJwk,
+          status: 'active', activatedAt: now, lastActiveAt: now,
+        };
+        const sessionId = `sess_${crypto.randomUUID()}`;
+        const token = signSessionToken(sessionId, user.id, actualRole);
+        const session: StoredSession = {
+          id: sessionId, userId: user.id, role: actualRole, deviceId: device.id,
+          installationId: device.installationId, tokenHash: hashOpaqueToken(token),
+          active: true, createdAt: now, lastSeenAt: now,
+          expiresAt: new Date(Date.now() + 30 * 86_400_000).toISOString(),
+        };
+        const registration = await registerStoredDevice({
+          uid: user.id, role: actualRole, device, session,
+          verifiedAdminLogin: { passwordHash: user.passwordHash },
+        });
+        if (registration.status === 'device_mismatch') {
+          res.status(403).json({
+            code: 'DEVICE_MISMATCH',
+            error: 'This account is already registered to another device.',
           });
-          if (registration.status === 'device_mismatch') {
-            res.status(403).json({
-              code: 'DEVICE_MISMATCH',
-              error: 'This account is already registered to another device.',
-            });
-            return;
-          }
-          const refreshedUser = await getStoredUser(user.id);
-          if (!refreshedUser) throw new Error('User disappeared after device registration.');
-          await checkAndDispatchStoredExpiryNotifications(refreshedUser);
-          res.json({ token, user: await buildStoredPublicUser(refreshedUser) });
           return;
         }
+        const refreshedUser = await getStoredUser(user.id);
+        if (!refreshedUser) throw new Error('User disappeared after device registration.');
+        await checkAndDispatchStoredExpiryNotifications(refreshedUser);
+        res.json({ token, user: await buildStoredPublicUser(refreshedUser, registration.device.id) });
+        return;
+      }
+
+      const activeDevice = await getActiveStoredDevice(user.id, actualRole);
+      if (!activeDevice) {
         res.status(403).json({
           code: 'DEVICE_REGISTRATION_REQUIRED',
           error: 'Please register this device to complete account setup.',
@@ -1758,7 +1769,7 @@ async function startServer() {
         return;
       }
       await checkAndDispatchStoredExpiryNotifications(user);
-      res.json({ user: await buildStoredPublicUser(user) });
+      res.json({ user: await buildStoredPublicUser(user, req.deviceId) });
     } catch (error) {
       console.error('Firestore current-user lookup failed:', error);
       res.status(500).json({ error: 'Unable to load your account at this time. Please try again.' });
@@ -2007,7 +2018,7 @@ async function startServer() {
         res.json({
           ok: true,
           mfaToken,
-          user: await buildStoredPublicUser(updatedUser),
+          user: await buildStoredPublicUser(updatedUser, req.deviceId),
         });
       } catch (error) {
         console.error('Firestore TOTP enable failed:', error);
@@ -2055,7 +2066,7 @@ async function startServer() {
 
         res.json({
           ok: true,
-          user: await buildStoredPublicUser(updatedUser),
+          user: await buildStoredPublicUser(updatedUser, req.deviceId),
         });
       } catch (error) {
         console.error('Firestore TOTP disable failed:', error);
@@ -2066,7 +2077,7 @@ async function startServer() {
 
   // Firestore device status and monthly transfer
   app.get('/api/devices/status',requireAuth,storedBackendRoute(async(req,res)=>{
-    res.json(await storedDeviceStatus(await requireStoredAccount(req)));
+    res.json(await storedDeviceStatus(await requireStoredAccount(req), req.deviceId, req.userRole));
   }));
 
   app.post('/api/devices/change/request',storedBackendRoute(async(req,res)=>{
@@ -2671,6 +2682,10 @@ async function startServer() {
             );
           }
         } else if (payment.purpose === 'device_change') {
+          const transferRole = await transaction.get(firestoreRefs.userRole(user.id));
+          if ((transferRole.exists ? transferRole.get('role') : user.role) === 'admin') {
+            return { kind: 'invalid_entitlement' as const, message: 'Administrator devices must be registered using MFA sign-in.' };
+          }
           activeDeviceSnapshots = await transaction.get(
             firestoreRefs.userDevices(user.id)
               .where('status', '==', 'active'),
@@ -3904,6 +3919,11 @@ async function startServer() {
       };
       const user=await createStoredStaff(req.userId!,staffUser);
       res.status(201).json({user});
+    }));
+  app.post('/api/admin/devices/self/:deviceId/revoke',requireAuth,requireRole('admin'),checkMfaStepUp,
+    storedBackendRoute(async(req,res)=>{
+      await revokeOwnStoredAdminDevice(req.userId!,String(req.params.deviceId),req.deviceId!,req.sessionId!);
+      res.json({ok:true});
     }));
   app.post('/api/admin/devices/:userId/override-reset',requireAuth,requireRole('admin'),checkMfaStepUp,
     storedBackendRoute(async(req,res)=>{

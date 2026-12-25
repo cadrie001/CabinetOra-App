@@ -718,6 +718,10 @@ export async function apiAdminCreateStaff(params: {
   });
 }
 
+export async function apiAdminRevokeOwnDevice(deviceId: string): Promise<{ ok: boolean }> {
+  return request(`/api/admin/devices/self/${encodeURIComponent(deviceId)}/revoke`, { method: 'POST' });
+}
+
 export async function apiAdminOverrideDeviceReset(
   userId: string,
 ): Promise<{ ok: boolean; user: AuthUser }> {

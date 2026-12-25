@@ -483,7 +483,7 @@ export async function listStoredAgentWorkspace(
       .sort(newestFirst)
       .map(async ticket => {
         const customer = users.get(ticket.userId);
-        const device = await getActiveStoredDevice(ticket.userId);
+        const device = await getActiveStoredDevice(ticket.userId, roles.get(ticket.userId) === 'admin' || (!roles.has(ticket.userId) && customer?.role === 'admin') ? 'admin' : undefined);
 
         return {
           ...ticket,

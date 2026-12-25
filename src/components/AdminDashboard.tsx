@@ -23,6 +23,7 @@ import {
   apiAdminGetOverview,
   apiAdminManualSubscription,
   apiAdminOverrideDeviceReset,
+  apiAdminRevokeOwnDevice,
   apiAdminUpdateCompanySeats,
   apiAdminUpdatePricing,
   apiAdminUpdateUserStatus,
@@ -288,6 +289,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout }
       setStaffEmail('');
       setStaffPassword('');
       setStatusMsg(`Created ${staffRole} account.`);
+      void loadAll();
+    } catch (err) {
+      handleSensitiveError(err);
+    }
+  };
+
+  const handleRevokeOwnDevice = async (deviceId: string) => {
+    if (!window.confirm('Revoke this device and sign it out? Your other devices will remain signed in.')) return;
+    setError(null);
+    setStatusMsg(null);
+    try {
+      await apiAdminRevokeOwnDevice(deviceId);
+      setStatusMsg('Device revoked. Other administrator devices remain signed in.');
       void loadAll();
     } catch (err) {
       handleSensitiveError(err);
@@ -1004,13 +1018,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout }
                           <td className="py-2.5 px-3 font-mono text-[11px]">{d.status}</td>
                           <td className="py-2.5 px-3 text-right">
                             {d.status === 'active' && (
-                              <button
-                                type="button"
-                                onClick={() => void handleOverrideDevice(d.userId)}
-                                className="px-2.5 py-1 rounded border border-[#F36C0B]/50 text-[#F36C0B] hover:bg-[#F36C0B]/10 text-[11px] font-semibold cursor-pointer"
-                              >
-                                Override Reset Device
-                              </button>
+                              d.userId === user.id && d.id === user.activeDevice?.id ? (
+                                <span className="text-zinc-500">Current device</span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => d.userId === user.id
+                                    ? void handleRevokeOwnDevice(d.id)
+                                    : void handleOverrideDevice(d.userId)}
+                                  className="px-2.5 py-1 rounded border border-[#F36C0B]/50 text-[#F36C0B] hover:bg-[#F36C0B]/10 text-[11px] font-semibold cursor-pointer"
+                                >
+                                  {d.userId === user.id ? 'Revoke device' : owner?.role === 'admin' ? 'Reset all devices' : 'Override Reset Device'}
+                                </button>
+                              )
                             )}
                           </td>
                         </tr>

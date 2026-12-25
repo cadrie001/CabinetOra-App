@@ -268,7 +268,7 @@ export async function changeStoredCompanyMember(actor:StoredUser, role:UserRole,
 }
 
 // Device status and free transfers. Password and membership are checked inside the transaction.
-export async function storedDeviceStatus(user:StoredUser){
+export async function storedDeviceStatus(user:StoredUser,currentDeviceId?:string,role?:UserRole){
   const [devicesDoc,historyDoc,pricing]=await Promise.all([
     refs.userDevices(user.id).get(),refs.deviceChangeHistory().where('userId','==',user.id).get(),getStoredPricing(),
   ]);
@@ -276,8 +276,8 @@ export async function storedDeviceStatus(user:StoredUser){
   const history=sorted(data<DeviceChangeRecord>(historyDoc),h=>h.changeDate);
   const monthKey=getMonthKeyInTimezone(user.billingTimezone);
   const changes=history.filter(h=>h.billingMonthKey===monthKey && !h.adminOverrideByUserId && h.reason!=='initial_registration');
-  return {activeDevice:devices.find(d=>d.status==='active')??null,devices,history,monthKey,deviceChangesThisMonth:changes.length,
-    freeDeviceChangesRemaining:changes.some(h=>h.isFree)?0:1,extraDeviceChangeFee:pricing.extraDeviceChangeFee,
+  return {activeDevice:devices.find(d=>d.status==='active' && (role!=='admin' || !currentDeviceId || d.id===currentDeviceId))??null,devices,history,monthKey,deviceChangesThisMonth:changes.length,
+    freeDeviceChangesRemaining:changes.some(h=>h.isFree)?0:1,extraDeviceChangeFee:role==='admin'?0:pricing.extraDeviceChangeFee,
     currency:pricing.currency,taxPercent:pricing.taxPercent};
 }
 export async function transferStoredDevice(params:{uid:string;password:string;device:{installationId:string;deviceName:string;platform:string;publicKeyJwk:JsonWebKey|null}}){
@@ -365,9 +365,41 @@ export async function createStoredStaff(actorId:string,staff:StoredUser){
   });
   return refreshed(staff.id);
 }
+// Revoke exactly one of the current administrator's other registered devices.
+export async function revokeOwnStoredAdminDevice(actorId:string,deviceId:string,currentDeviceId:string,sessionId:string){
+  safeDocumentId(deviceId);
+  if (!currentDeviceId || currentDeviceId===deviceId) return error(400,'Use logout on your current device.');
+  await transact(async tx=>{
+    const {user:actor}=await activeActor(tx,actorId,['admin']);
+    const deviceRef=refs.userDevice(actorId,deviceId);
+    const [device,currentSession,currentDevice,sessions]=await Promise.all([
+      tx.get(deviceRef),tx.get(refs.session(safeDocumentId(sessionId))),
+      tx.get(refs.userDevice(actorId,safeDocumentId(currentDeviceId))),
+      tx.get(refs.sessions().where('userId','==',actorId).where('deviceId','==',deviceId).where('active','==',true).limit(401)),
+    ]);
+    if (!currentSession.exists || currentSession.get('active')!==true ||
+        currentSession.get('userId')!==actorId || currentSession.get('role')!=='admin' ||
+        currentSession.get('deviceId')!==currentDeviceId || !currentDevice.exists ||
+        currentDevice.get('userId')!==actorId || currentDevice.get('status')!=='active' ||
+        currentDevice.get('installationId')!==currentSession.get('installationId')) {
+      return error(401,'Administrator session is no longer active.');
+    }
+    if (!device.exists || device.get('userId')!==actorId || device.get('id')!==deviceId) return error(404,'Device not found.');
+    if (device.get('status')!=='active') return error(409,'Device is already revoked.');
+    if (sessions.size>400) return error(409,'Too many active sessions; administrator cleanup required.');
+    const now=nowIso();
+    tx.update(deviceRef,{status:'revoked',revokedAt:now,revokedReason:'admin_own_device_revoked'});
+    revokeSessions(tx,sessions,'admin_own_device_revoked');
+    audit(tx,{actorUserId:actorId,actorEmail:actor.email,actorRole:'admin',eventType:'ADMIN_OWN_DEVICE_REVOKED',
+      severity:'warning',summary:'Administrator revoked one of their own devices',details:String(device.get('deviceName')||deviceId)},now);
+    notify(tx,{userId:actorId,recipientEmail:actor.email,category:'security_alert',subject:'Administrator device revoked',
+      bodyPreview:'An administrator device was revoked. Other authorised devices remain signed in.'},now);
+  });
+}
 export async function resetStoredDevice(actorId:string,uid:string){
   await transact(async tx=>{
     const {user:actor}=await activeActor(tx,actorId,['admin']);
+    if (actorId===uid) return error(400,'Use individual device revocation for your administrator account.');
     const target=await targetUser(tx,uid);
     const [devices,sessions,pricing]=await Promise.all([activeDevices(tx,uid),activeSessions(tx,uid),tx.get(refs.pricingConfig())]);
     const old=devices.docs[0]?.data() as StoredDevice|undefined, now=nowIso(), historyId=id('dch');

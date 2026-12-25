@@ -843,6 +843,7 @@ export async function getStoredUserRole(
 
 export async function getActiveStoredDevice(
   uid: string,
+  role?: UserRole,
 ): Promise<StoredDevice | null> {
   const snapshot = await firestoreRefs.userDevices(uid)
     .where('status', '==', 'active')
@@ -851,11 +852,21 @@ export async function getActiveStoredDevice(
 
   if (snapshot.empty) return null;
 
-  if (snapshot.size > 1) {
+  if (snapshot.size > 1 && role !== 'admin') {
     throw new Error(`Account ${uid} has multiple active registered devices.`);
   }
 
   return snapshot.docs[0].data() as StoredDevice;
+}
+
+// A privileged session is bound to its own active device, not an arbitrary device.
+export async function getStoredActiveDeviceById(uid: string, deviceId: string): Promise<StoredDevice | null> {
+  if (!deviceId || deviceId.includes('/') || deviceId === '.' || deviceId === '..') return null;
+  const snapshot = await firestoreRefs.userDevice(uid, deviceId).get();
+  if (!snapshot.exists) return null;
+  const device = snapshot.data() as StoredDevice;
+  return device.id === deviceId && device.userId === uid && device.status === 'active'
+    ? device : null;
 }
 
 export async function getStoredSession(
@@ -1099,18 +1110,24 @@ export async function registerStoredDevice(params: {
   device: StoredDevice;
   session: StoredSession;
   googleIdentityKey?: string;
+  // Internal-only proof: supplied exclusively after password and MFA verification.
+  verifiedAdminLogin?: { passwordHash: string };
 }): Promise<{ status: 'registered' | 'existing_device' | 'device_mismatch'; device: StoredDevice }> {
   return runFirestoreTransaction(async (transaction) => {
     const userRef = firestoreRefs.user(params.uid);
     const privateRef = firestoreRefs.userPrivateInfo(params.uid);
     const roleRef = firestoreRefs.userRole(params.uid);
-    const activeDevicesQuery = firestoreRefs.userDevices(params.uid)
-      .where('status', '==', 'active')
-      .limit(2);
-    const activeSessionsQuery = firestoreRefs.sessions()
-      .where('userId', '==', params.uid)
-      .where('active', '==', true)
-      .limit(451);
+    const adminMultiDevice = params.role === 'admin';
+    const activeDevices = firestoreRefs.userDevices(params.uid).where('status', '==', 'active');
+    const activeSessions = firestoreRefs.sessions()
+      .where('userId', '==', params.uid).where('active', '==', true);
+    // The administrator queries are scoped to this installation only.
+    const activeDevicesQuery = (adminMultiDevice
+      ? activeDevices.where('installationId', '==', params.device.installationId)
+      : activeDevices).limit(2);
+    const activeSessionsQuery = (adminMultiDevice
+      ? activeSessions.where('installationId', '==', params.device.installationId)
+      : activeSessions).limit(451);
     const pricingRef = firestoreRefs.pricingConfig();
 
     const [
@@ -1139,6 +1156,18 @@ export async function registerStoredDevice(params: {
     }
     if ((roleSnapshot.exists ? roleSnapshot.get('role') : user.role) !== params.role) {
       throw new Error('DEVICE_REGISTRATION_ROLE_CHANGED');
+    }
+    if (adminMultiDevice && (!params.verifiedAdminLogin ||
+        !params.verifiedAdminLogin.passwordHash ||
+        privateSnapshot.get('passwordHash') !== params.verifiedAdminLogin.passwordHash ||
+        params.googleIdentityKey)) {
+      throw new Error('ADMIN_PASSWORD_AND_MFA_REQUIRED');
+    }
+    if (params.device.userId !== params.uid || !params.device.installationId ||
+        params.device.status !== 'active' || params.session.userId !== params.uid ||
+        params.session.role !== params.role || params.session.installationId !== params.device.installationId ||
+        !params.session.active) {
+      throw new Error('DEVICE_REGISTRATION_INVALID_SESSION');
     }
     if (params.googleIdentityKey && (params.role === 'admin' || user.mfaEnabled || user.totpEnabled ||
         userSnapshot.get('googleIdentityKey') !== params.googleIdentityKey)) {
@@ -1197,6 +1226,10 @@ export async function registerStoredDevice(params: {
       return { status: 'device_mismatch', device: existing };
     }
 
+    if (existing && (existing.userId !== params.uid || existing.status !== 'active' ||
+        existing.id !== devicesSnapshot.docs[0].id)) {
+      throw new Error('INVALID_REGISTERED_DEVICE');
+    }
     const activeDevice = existing ?? params.device;
 
     if (!existing) {
@@ -1234,7 +1267,7 @@ export async function registerStoredDevice(params: {
           channel,
           category: 'security_alert',
           subject: 'Device registered on your CABINETORA account',
-          bodyPreview: `Device "${activeDevice.deviceName}" (${activeDevice.platformLabel}) was registered as your single authorised device on ${new Date(now).toUTCString()}.`,
+          bodyPreview: `Device "${activeDevice.deviceName}" (${activeDevice.platformLabel}) was registered as ${adminMultiDevice ? 'an authorised administrator device' : 'your single authorised device'} on ${new Date(now).toUTCString()}.`,
           read: channel === 'email',
           createdAt: now,
         });
@@ -1248,7 +1281,7 @@ export async function registerStoredDevice(params: {
         actorRole: params.role,
         eventType: 'DEVICE_REGISTERED',
         severity: 'info',
-        summary: 'Primary device registered for account',
+        summary: adminMultiDevice ? 'Administrator device registered after MFA' : 'Primary device registered for account',
         details: `${activeDevice.deviceName} (${activeDevice.installationId})`,
       });
     } else {
@@ -1257,6 +1290,15 @@ export async function registerStoredDevice(params: {
         { lastActiveAt: now },
       );
       activeDevice.lastActiveAt = now;
+      if (adminMultiDevice) {
+        transaction.create(auditRef, {
+          id: auditRef.id, timestamp: now,
+          actorUserId: params.uid, actorEmail: user.email, actorRole: 'admin',
+          eventType: 'ADMIN_LOGIN_SUCCESS', severity: 'info',
+          summary: 'Administrator signed in on an authorised device after MFA',
+          details: activeDevice.deviceName,
+        });
+      }
     }
 
     for (const sessionDoc of sessionsSnapshot.docs) {
@@ -1279,20 +1321,22 @@ export async function registerStoredDevice(params: {
 
 export async function buildStoredPublicUser(
   user: StoredUser,
+  currentDeviceId?: string,
 ): Promise<AuthUser> {
   const uid = user.id;
   const monthKey = getMonthKeyInTimezone(user.billingTimezone || 'UTC');
 
+  const role = await getStoredUserRole(uid, user.role);
   const [
-    role,
     device,
     projectSnapshot,
     companySnapshot,
     pricingSnapshot,
     historySnapshot,
   ] = await Promise.all([
-    getStoredUserRole(uid, user.role),
-    getActiveStoredDevice(uid),
+    role === 'admin' && currentDeviceId
+      ? getStoredActiveDeviceById(uid, currentDeviceId)
+      : getActiveStoredDevice(uid, role),
     firestoreRefs.userProjects(uid).get(),
     user.companyId
       ? firestoreRefs.company(user.companyId).get()
@@ -1367,6 +1411,7 @@ export async function createStoredLoginSession(params: {
   await runFirestoreTransaction(async (transaction) => {
     const userRef = firestoreRefs.user(params.userId);
     const privateRef = firestoreRefs.userPrivateInfo(params.userId);
+    const roleRef = firestoreRefs.userRole(params.userId);
     const deviceRef = firestoreRefs.userDevice(params.userId, params.deviceId);
     const sessionQuery = firestoreRefs.sessions()
       .where("userId", "==", params.userId)
@@ -1376,15 +1421,20 @@ export async function createStoredLoginSession(params: {
       ? firestoreRefs.companyMembers(params.companyId)
           .where("userId", "==", params.userId).limit(2)
       : null;
-    const [userSnapshot, privateSnapshot, deviceSnapshot, sessionsSnapshot, membersSnapshot] =
+    const [userSnapshot, privateSnapshot, deviceSnapshot, sessionsSnapshot, membersSnapshot, roleSnapshot] =
       await Promise.all([
         transaction.get(userRef),
         transaction.get(privateRef),
         transaction.get(deviceRef),
         transaction.get(sessionQuery),
         memberQuery ? transaction.get(memberQuery) : Promise.resolve(null),
+        transaction.get(roleRef),
       ]);
     if (!userSnapshot.exists) throw new Error("login_user_not_found");
+    const storedRole = roleSnapshot.exists ? roleSnapshot.get('role') : userSnapshot.get('role');
+    if (storedRole === 'admin' || storedRole !== params.role) {
+      throw new Error('LOGIN_ROLE_CHANGED_OR_ADMIN_MFA_REQUIRED');
+    }
     if (userSnapshot.get("status") !== "active" || userSnapshot.get("emailVerified") !== true) {
       throw new Error("login_account_not_active");
     }
