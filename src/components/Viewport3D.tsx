@@ -31,6 +31,7 @@ import {
   MASONITE_WHITE_FACE_HEX,
 } from '../data/pgBisonColors';
 import { getHandleColorOption } from '../data/wallPaintColors';
+import { getUploadedBoardTexture, boardFinishUV } from '../data/extraBoardTextures';
 import { createWorktopTexture, getWorktopPattern } from '../data/worktopColors';
 import {
   isCabinetFloorStandingForPlinth,
@@ -426,6 +427,77 @@ function createMelamineTexture(
   return tex;
 }
 
+// Rendering-only UVs based on panel dimensions and the manufacturing grain setting.
+function createTexturedPanelBox(w: number, h: number, d: number, p: GeneratedPanel) {
+  const geo = new THREE.BoxGeometry(w, h, d);
+  const texture = getUploadedBoardTexture(p.colorId);
+  if (!texture || p.isTimber || p.isAluminium || p.category === 'worktop' ||
+      (p.category === 'back' && p.thickness <= 6)) return geo;
+  const uv = geo.getAttribute('uv');
+  const index = geo.index;
+  if (!index) return geo;
+  // BoxGeometry face order: +X/-X, +Y/-Y, +Z/-Z.
+  const sizes: [number, number][] = [[d,h],[d,h],[w,d],[w,d],[w,h],[w,h]];
+  const lengthAlongU = p.orientation === 'horizontal';
+  const grainAlongU = lengthAlongU !== (p.grain === 'cross') !== Boolean(p.swapWL);
+  for (let face = 0; face < geo.groups.length; face++) {
+    const group = geo.groups[face];
+    const [faceU, faceV] = sizes[group.materialIndex ?? face];
+    const seen = new Set<number>();
+    // The broad faces use the cutting grain; thickness edges use their long axis.
+    const isBroad = p.orientation === 'horizontal' ? face === 2 || face === 3 :
+      p.verticalFaceAxis === 'side' ? face === 0 || face === 1 : face === 4 || face === 5;
+    const targetU = isBroad ? grainAlongU : faceU > faceV;
+    for (let i = group.start; i < group.start + group.count; i++) {
+      const v = index.getX(i);
+      if (seen.has(v)) continue;
+      seen.add(v);
+      const [u2,v2] = boardFinishUV(texture, uv.getX(v), uv.getY(v), faceU, faceV, targetU);
+      uv.setXY(v,u2,v2);
+    }
+  }
+  uv.needsUpdate = true;
+  return geo;
+}
+
+type PresentationFloor = 'tiles' | 'plain' | 'timber';
+
+function createPresentationFloorTexture(style: 'tiles' | 'timber'): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 256;
+  const ctx = canvas.getContext('2d')!;
+  if (style === 'tiles') {
+    ctx.fillStyle = '#f4f5f5';
+    ctx.fillRect(0,0,256,256);
+    ctx.strokeStyle = '#c1c6c9';
+    ctx.lineWidth = 1.1;
+    ctx.strokeRect(0.5,0.5,255,255);
+  } else {
+    // A quiet, repeating timber floor preview, independent of cabinet materials.
+    for (let i=0; i<4; i++) {
+      ctx.fillStyle = ['#bfa486','#cfb69b','#c6aa8d','#d3b99c'][i];
+      ctx.fillRect(i*64,0,64,256);
+      ctx.strokeStyle = '#a58d75';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(i*64+0.5,0.5,63,255);
+      for (let j=0;j<17;j++) {
+        ctx.strokeStyle = j%3===0 ? 'rgba(255,255,255,0.11)' : 'rgba(80,50,20,0.07)';
+        ctx.beginPath();
+        const x = i*64+3+j*3.4;
+        ctx.moveTo(x,0);
+        ctx.bezierCurveTo(x+2,85,x-2,170,x,256);
+        ctx.stroke();
+      }
+    }
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(style === 'tiles' ? 32/0.6 : 32/0.72, style === 'tiles' ? 32/0.6 : 32/1.2);
+  tex.anisotropy = 4;
+  return tex;
+}
+
 function createMasoniteTexture(
   face: 'brown_front' | 'white_front' | 'brown_mesh',
   maxAnisotropy: number,
@@ -518,6 +590,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   const [xray, setXray] = useState(false);
   const [showRoomWalls, setShowRoomWalls] = useState(true);
   const [lightingPreset, setLightingPreset] = useState<LightingPreset>('studio');
+  const [presentationFloor, setPresentationFloor] = useState<PresentationFloor>('tiles');
   const [allOpen, setAllOpen] = useState(false);
   const [underneathView, setUnderneathView] = useState(false);
   const [presentationHint, setPresentationHint] = useState<string | null>(null);
@@ -647,6 +720,9 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     keyLight: THREE.DirectionalLight;
     fillLight: THREE.HemisphereLight;
     rimLight: THREE.DirectionalLight;
+    underFillLight: THREE.DirectionalLight;
+    floorMat: THREE.MeshStandardMaterial;
+    floorTextures: Record<'tiles' | 'timber', THREE.CanvasTexture>;
     matCache: Map<string, THREE.MeshStandardMaterial>;
     texCache: Map<string, THREE.CanvasTexture>;
     clickableMeshes: THREE.Object3D[];
@@ -684,7 +760,10 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     container.appendChild(renderer.domElement);
 
     const pmrem = new THREE.PMREMGenerator(renderer);
-    scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    const studioEnvironment = new RoomEnvironment();
+    const environmentTarget = pmrem.fromScene(studioEnvironment, 0.04);
+    scene.environment = environmentTarget.texture;
+    studioEnvironment.dispose();
     scene.environmentIntensity = 0.30;
     pmrem.dispose();
 
@@ -705,8 +784,9 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     const keyLight = new THREE.DirectionalLight(0xfff6e9, 0.95);
     keyLight.position.set(3.2, 4.8, 3.8);
     keyLight.castShadow = !isSoftwareGl;
-    keyLight.shadow.mapSize.width = 1024;
-    keyLight.shadow.mapSize.height = 1024;
+    const mobileLike = window.matchMedia('(pointer: coarse)').matches;
+    const shadowResolution = Math.min(renderer.capabilities.maxTextureSize, mobileLike || isSoftwareGl ? 1024 : 2048);
+    keyLight.shadow.mapSize.set(shadowResolution, shadowResolution);
     keyLight.shadow.camera.near = 0.5;
     keyLight.shadow.camera.far = 16;
     const d = 4.2;
@@ -714,8 +794,8 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     keyLight.shadow.camera.right = d;
     keyLight.shadow.camera.top = d;
     keyLight.shadow.camera.bottom = -d;
-    keyLight.shadow.bias = -0.0005;
-    keyLight.shadow.normalBias = 0.02;
+    keyLight.shadow.bias = -0.00035;
+    keyLight.shadow.normalBias = 0.006;
     scene.add(keyLight);
 
     const rimLight = new THREE.DirectionalLight(0xdbeafe, 0.28);
@@ -734,6 +814,10 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       metalness: 0.02,
       envMapIntensity: 0.15,
     });
+    const floorTextures = {
+      tiles: createPresentationFloorTexture('tiles'),
+      timber: createPresentationFloorTexture('timber'),
+    };
     const floor = new THREE.Mesh(floorGeo, floorMat);
     floor.rotation.x = -Math.PI / 2;
     floor.receiveShadow = true;
@@ -776,6 +860,9 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       keyLight,
       fillLight,
       rimLight,
+      underFillLight,
+      floorMat,
+      floorTextures,
       matCache,
       texCache,
       clickableMeshes,
@@ -1408,6 +1495,8 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       texCache.forEach((t) => t.dispose());
       floorGeo.dispose();
       floorMat.dispose();
+      Object.values(floorTextures).forEach((t) => t.dispose());
+      environmentTarget.dispose();
       explodeGrid.geometry.dispose();
       gridMats.forEach((gm) => gm.dispose());
       renderer.dispose();
@@ -1447,10 +1536,34 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       obj.rimLight.intensity = 0.28;
     }
 
+    if (presentationMode) {
+      if (lightingPreset === 'studio') {
+        bgHex = isDark ? 0x151a20 : 0xeff2f6;
+        obj.keyLight.color.setHex(0xfffaf2);
+        obj.keyLight.intensity = 1.06;
+        obj.fillLight.intensity = 0.55;
+        obj.rimLight.color.setHex(0xf0f5ff);
+        obj.rimLight.intensity = 0.23;
+      }
+      obj.scene.environmentIntensity = 0.43;
+      obj.renderer.toneMappingExposure = 0.98;
+      obj.underFillLight.intensity = 0.12;
+    } else {
+      obj.scene.environmentIntensity = 0.30;
+      obj.renderer.toneMappingExposure = 0.92;
+      obj.underFillLight.intensity = 0.42;
+    }
+    obj.floorMat.map = presentationMode && presentationFloor !== 'plain'
+      ? obj.floorTextures[presentationFloor] : null;
+    obj.floorMat.color.setHex(presentationMode
+      ? isDark ? 0x777b83 : presentationFloor === 'timber' ? 0xffffff : 0xe8ebef
+      : isDark ? 0x1a1c20 : 0xe7e3da);
+    obj.floorMat.roughness = presentationMode ? 0.76 : 0.88;
+    obj.floorMat.needsUpdate = true;
     obj.scene.background = new THREE.Color(bgHex);
-    obj.scene.fog = new THREE.FogExp2(bgHex, 0.024);
+    obj.scene.fog = new THREE.FogExp2(bgHex, presentationMode ? 0.012 : 0.024);
     requestRenderRef.current();
-  }, [lightingPreset, theme]);
+  }, [lightingPreset, theme, presentationMode, presentationFloor]);
 
   // Rebuild 3D room & cabinet geometry whenever project data / xray / room walls change
   useEffect(() => {
@@ -1481,7 +1594,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
     const seamLineMat = new THREE.LineBasicMaterial({
       color: theme === 'dark' ? 0x09090b : 0x27272a,
       transparent: true,
-      opacity: theme === 'dark' ? 0.36 : 0.22,
+      opacity: presentationMode ? 0.065 : theme === 'dark' ? 0.36 : 0.22,
     });
     const seamLineXrayMat = new THREE.LineBasicMaterial({
       color: theme === 'dark' ? 0x71717a : 0x52525b,
@@ -1515,25 +1628,50 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       isEdgeBand = false,
     ): THREE.MeshStandardMaterial => {
       const col = colorMap.get(colorId) ?? colors[0];
-      const key = `${col.id}__${transparentMode ? 'xray' : 'solid'}__${isEdgeBand ? 'edge' : 'face'}`;
+      const uploaded = getUploadedBoardTexture(col.id);
+      const texKey = `board__${col.id}__${col.hex}__${col.isWoodgrain}`;
+      const key = `${texKey}__${col.finish}__${transparentMode ? 'xray' : 'solid'}__${isEdgeBand ? 'edge' : 'face'}`;
       const existing = matCache.get(key);
       if (existing) return existing;
 
-      let tex = texCache.get(col.id);
-      if (!tex) {
-        tex = createMelamineTexture(col.hex, col.isWoodgrain, maxAniso);
-        texCache.set(col.id, tex);
+      let tex = texCache.get(texKey);
+      if (!tex && !isEdgeBand) {
+        const boardTex = createMelamineTexture(col.hex, col.isWoodgrain, Math.min(maxAniso, 8));
+        tex = boardTex;
+        texCache.set(texKey, boardTex);
+        if (uploaded) {
+          boardTex.wrapS = boardTex.wrapT = THREE.MirroredRepeatWrapping;
+          const image = new Image();
+          image.onload = () => {
+            if (sceneObjectsRef.current !== obj || texCache.get(texKey) !== boardTex) return;
+            const canvas = document.createElement('canvas');
+            canvas.width = image.naturalWidth;
+            canvas.height = image.naturalHeight;
+
+            const context = canvas.getContext('2d');
+            if (!context) return;
+
+            context.drawImage(image, 0, 0);
+
+            boardTex.dispose();
+            boardTex.image = canvas;
+            boardTex.needsUpdate = true;
+            requestRenderRef.current();
+          };
+          // The existing procedural woodgrain remains visible if a download fails.
+          image.src = uploaded.url;
+        }
       }
 
       const roughness =
-        col.finish === 'Gloss' ? 0.16 : col.finish === 'Matt' ? 0.82 : 0.62;
+        uploaded ? 0.74 : col.finish === 'Gloss' ? 0.16 : col.finish === 'Matt' ? 0.82 : 0.62;
 
       const mat = new THREE.MeshStandardMaterial({
-        map: isEdgeBand ? null : tex,
+        map: isEdgeBand ? null : (tex ?? null),
         color: isEdgeBand ? new THREE.Color(col.hex) : new THREE.Color(0xffffff),
         roughness: isEdgeBand ? 0.55 : roughness,
-        metalness: 0.03,
-        envMapIntensity: col.finish === 'Gloss' ? 0.55 : 0.22,
+        metalness: 0,
+        envMapIntensity: col.finish === 'Gloss' ? 0.55 : 0.29,
         transparent: transparentMode,
         opacity: transparentMode ? 0.24 : 1,
         depthWrite: !transparentMode,
@@ -1590,9 +1728,9 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       let roughness = 0.24;
 
       if (finish === 'black') {
-        color = 0x222326;
-        metalness = 0.4;
-        roughness = 0.45;
+        color = 0x181a1c;
+        metalness = 0.28;
+        roughness = 0.4;
       } else if (finish === 'silver') {
         color = 0xd4d4d8;
         metalness = 0.88;
@@ -2376,7 +2514,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         const buildDoorNode = (): THREE.Object3D => {
           const style = p.doorStyle ?? 'solid_wood';
           if (style === 'solid_wood') {
-            const boxGeo = new THREE.BoxGeometry(w, h, d);
+            const boxGeo = createTexturedPanelBox(w, h, d, p);
             const m = new THREE.Mesh(boxGeo, mats);
             m.castShadow = !isOuterOpaqueXray;
             m.receiveShadow = true;
@@ -2396,7 +2534,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
             [0, -h / 2 + stileW / 2, Math.max(0.01, w - 2 * stileW), stileW, d],
           ];
           for (const [px, py, bw, bh, bd] of parts) {
-            const barGeo = new THREE.BoxGeometry(bw, bh, bd);
+            const barGeo = isAlu ? new THREE.BoxGeometry(bw, bh, bd) : createTexturedPanelBox(bw, bh, bd, p);
             const bar = new THREE.Mesh(barGeo, frameMat);
             bar.position.set(px, py, 0);
             bar.castShadow = !isOuterOpaqueXray;
@@ -2437,7 +2575,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
           shape.closePath();
           geo = new THREE.ExtrudeGeometry(shape, { depth: h, bevelEnabled: false });
         } else {
-          geo = new THREE.BoxGeometry(w, h, d);
+          geo = createTexturedPanelBox(w, h, d, p);
         }
 
         if (p.lShape || p.polygonShape) {
@@ -4049,6 +4187,16 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
             >
               <Sun className="w-3.5 h-3.5 text-[#F36C0B]" />
               <span className="capitalize">{lightingPreset} Light</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setPresentationFloor((p) => p === 'tiles' ? 'plain' : p === 'plain' ? 'timber' : 'tiles')}
+              className="inline-flex items-center gap-1.5 min-h-[40px] px-3 py-1.5 rounded-xl text-xs font-medium hover:bg-[#F5F7FA] dark:hover:bg-[#1A2942] whitespace-nowrap shrink-0 cursor-pointer"
+              title="Change presentation floor"
+            >
+              <Square className="w-3.5 h-3.5" />
+              <span className="capitalize">{presentationFloor} Floor</span>
             </button>
 
             <button

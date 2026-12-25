@@ -32,6 +32,7 @@ import { SettingsView } from './components/SettingsView';
 import { SubscriptionModal } from './components/SubscriptionModal';
 import { SupportChatWidget } from './components/SupportChatWidget';
 import { Viewport3D } from './components/Viewport3D';
+import { withUploadedBoardTextures } from './data/extraBoardTextures';
 import {
   DEFAULT_PG_BISON_COLORS,
   buildMaterialsForPreferredColor,
@@ -116,7 +117,7 @@ export default function App() {
   const [screen, setScreen] = useState<'auth' | 'menu' | 'designer'>('auth');
   const [projects, setProjects] = useState<Project[]>([]);
   const [activeProjectIdState, setActiveProjectIdState] = useState<string>('');
-  const [colors, setColors] = useState<MelamineColor[]>(() => loadColorLibrary());
+  const [colors, setColors] = useState<MelamineColor[]>(() => withUploadedBoardTextures(loadColorLibrary()));
   const [theme, setTheme] = useState<'light' | 'dark'>(() => loadThemePreference());
   const [unit, setUnit] = useState<DisplayUnit>(() => loadUnitPreference());
 
@@ -244,8 +245,9 @@ export default function App() {
         apiGetPalettes(),
       ]);
       if (cloudPalettes && cloudPalettes.length > 0) {
-        setColors(cloudPalettes);
-        saveColorLibrary(cloudPalettes);
+        const mergedPalettes = withUploadedBoardTextures(cloudPalettes);
+        setColors(mergedPalettes);
+        saveColorLibrary(mergedPalettes);
       }
       if (cloudProjects.length > 0) {
         const normalizedCloud = cloudProjects.map(normalizeProjectDoorSizing);
@@ -500,10 +502,11 @@ export default function App() {
   };
 
   const handleUpdateColors = (next: MelamineColor[]) => {
-    setColors(next);
-    saveColorLibrary(next);
+    const mergedPalettes = withUploadedBoardTextures(next);
+    setColors(mergedPalettes);
+    saveColorLibrary(mergedPalettes);
     if (authUser) {
-      void apiSavePalettes(next).catch(() => {});
+      void apiSavePalettes(mergedPalettes).catch(() => {});
     }
   };
 

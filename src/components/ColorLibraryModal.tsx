@@ -6,6 +6,7 @@ import {
   inferMelamineCategory,
 } from '../data/pgBisonColors';
 import { MelamineColor } from '../types';
+import { getUploadedBoardTexture } from '../data/extraBoardTextures';
 
 export type ColorTargetRole =
   | 'carcassColorId'
@@ -52,7 +53,8 @@ type RangeFilter =
   | 'Supatexture'
   | 'Carcassing'
   | 'Woodgrain'
-  | 'Tops';
+  | 'Tops'
+  | 'Uploaded Textures';
 
 const RANGE_FILTERS: { key: RangeFilter; label: string }[] = [
   { key: 'all', label: 'All' },
@@ -62,6 +64,7 @@ const RANGE_FILTERS: { key: RangeFilter; label: string }[] = [
   { key: 'Supatexture', label: 'Supatexture' },
   { key: 'Carcassing', label: 'Carcassing' },
   { key: 'Woodgrain', label: 'Woodgrains' },
+  { key: 'Uploaded Textures', label: 'Uploaded textures' },
   { key: 'Tops', label: 'Formica / Luxora' },
 ];
 
@@ -437,6 +440,7 @@ export const ColorLibraryModal: React.FC<ColorLibraryModalProps> = ({
         {/* Swatch Grid */}
         <div className="flex-1 overflow-y-auto p-5 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
           {filtered.map((c) => {
+            const texture = getUploadedBoardTexture(c.id);
             const isSelected = c.id === currentColorId || c.id === resolvedCurrentId;
             const rangeSummary =
               c.ranges && c.ranges.length > 0 ? c.ranges.slice(0, 2).join(', ') : c.category;
@@ -458,7 +462,13 @@ export const ColorLibraryModal: React.FC<ColorLibraryModalProps> = ({
                     className="w-full h-16 rounded-lg border border-black/10 relative overflow-hidden mb-2"
                     style={{ backgroundColor: c.hex }}
                   >
-                    {c.isWoodgrain && (
+                    {texture && (
+                      <img src={texture.url} alt="" loading="lazy" decoding="async"
+                        className="absolute inset-0 w-full h-full object-cover"
+                        onError={(event) => { event.currentTarget.hidden = true; }}
+                      />
+                    )}
+                    {!texture && c.isWoodgrain && (
                       <div
                         className="absolute inset-0 opacity-20"
                         style={{
@@ -483,7 +493,7 @@ export const ColorLibraryModal: React.FC<ColorLibraryModalProps> = ({
                     {rangeSummary}
                   </div>
                 </button>
-                <div className="mt-1.5 flex items-center justify-between pt-1.5 border-t border-zinc-100 dark:border-zinc-800">
+                {!texture && <div className="mt-1.5 flex items-center justify-between pt-1.5 border-t border-zinc-100 dark:border-zinc-800">
                   <button
                     type="button"
                     onClick={() => startEdit(c)}
@@ -501,7 +511,7 @@ export const ColorLibraryModal: React.FC<ColorLibraryModalProps> = ({
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>
                   )}
-                </div>
+                </div>}
               </div>
             );
           })}
