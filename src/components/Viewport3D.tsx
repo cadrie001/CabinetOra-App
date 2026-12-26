@@ -21,8 +21,12 @@ import {
   generateCabinetPanels,
   getCabinetTotalFootprint,
   getEffectiveHangingRailWorldY,
+  getIslandBoxZSpan,
 } from '../engine/geometry';
 import { getBackSettings } from '../engine/backPanel';
+import { worldCollisionBox, collisionDepth, safeTravelFraction, nearSweep,
+  hingeEdgeRelief, frontMotionPriority,
+  type CollisionBox, type CollisionVec3 } from '../engine/doorCollision';
 import { resolvePhysicalEdges } from '../engine/edgeBanding';
 import {
   buildColorLookupMap,
@@ -31,7 +35,16 @@ import {
   MASONITE_WHITE_FACE_HEX,
 } from '../data/pgBisonColors';
 import { getHandleColorOption } from '../data/wallPaintColors';
-import { getUploadedBoardTexture, boardFinishUV } from '../data/extraBoardTextures';
+import {
+  getUploadedBoardTexture,
+  boardGrainUV,
+  boardPanelGrainAxis,
+  dominantAxis,
+  stableBoardPhase,
+  type BoardGrainScale,
+  type BoardTextureSize,
+  type GrainVec3,
+} from '../data/extraBoardTextures';
 import { createWorktopTexture, getWorktopPattern } from '../data/worktopColors';
 import {
   isCabinetFloorStandingForPlinth,
@@ -111,9 +124,14 @@ interface AnimatedPartEntry {
   maxAngleRad: number;
   maxThrowZ: number;
   maxClearX: number;
+  // Actual slab face extent from the hinge pivot, including laminated thickness.
+  hingeFrontExtentM?: number;
   drawerTravelM: number;
   hingeLinks?: THREE.Mesh[];
   runnerMidCarrier?: THREE.Group;
+  collisionProxies?: CollisionProxy[];
+  collisionRadiusM?: number;
+  collisionBlocked?: boolean;
 }
 
 function applyDoorTransform(anim: AnimatedPartEntry, pressDepthM: number, reboundAngleRad: number) {
@@ -121,15 +139,22 @@ function applyDoorTransform(anim: AnimatedPartEntry, pressDepthM: number, reboun
   if (anim.role === 'door_top_lift') {
     anim.motionGroup.rotation.set(-theta, 0, 0);
     const liftSin = Math.sin(Math.min(theta, Math.PI * 0.92));
-    anim.motionGroup.position.set(0, 0.003 * liftSin, 0.005 * liftSin + pressDepthM);
+    // The top edge must clear the header rather than sweep into it.
+    const relief = hingeEdgeRelief(theta, anim.hingeFrontExtentM ?? 0);
+    anim.motionGroup.position.set(0, -relief, 0.005 * liftSin + pressDepthM);
     return;
   }
 
-  anim.motionGroup.rotation.y = anim.rotSign * theta;
+  anim.motionGroup.rotation.set(0, anim.rotSign * theta, 0);
 
   const clampedTheta = Math.min(theta, Math.PI * 0.92);
   const throwOut = anim.maxThrowZ * Math.sin(clampedTheta) + pressDepthM;
-  const clearSide = -anim.hingeSign * anim.maxClearX * (1 - Math.cos(Math.min(theta, Math.PI)));
+  // The previous 2 mm linkage allowance alone was not sufficient for
+  // normal 16/18 mm fronts: the rotating outer face hit a neighbouring
+  // cupboard almost immediately. Clear that finite-thickness face first.
+  const relief = hingeEdgeRelief(theta, anim.hingeFrontExtentM ?? 0);
+  const clearSide = -anim.hingeSign *
+    (anim.maxClearX * (1 - Math.cos(Math.min(theta, Math.PI))) + relief);
   anim.motionGroup.position.set(
     anim.outX * throwOut + anim.sideX * clearSide,
     0,
@@ -348,6 +373,244 @@ function stepDrawerHardwareAnimation(anim: AnimatedPartEntry, dt: number): boole
   return active;
 }
 
+interface CollisionProxy {
+  object: THREE.Object3D;
+  center: CollisionVec3;
+  half: CollisionVec3;
+  cabinetId: string;
+  /** Own-cabinet fills/worktops/fixed fronts are obstacles; the normal hinge mounting carcass is not. */
+  ownBlocking: boolean;
+}
+
+interface CollisionObstacle {
+  box: CollisionBox;
+  cabinetId: string;
+  ownBlocking: boolean;
+}
+
+function collisionProxy(object: THREE.Object3D, cabinetId: string, center: CollisionVec3,
+  size: CollisionVec3, ownBlocking = false): CollisionProxy {
+  return { object, cabinetId, center, half: [size[0]/2, size[1]/2, size[2]/2], ownBlocking };
+}
+
+function meshCollisionProxy(object: THREE.Mesh, cabinetId: string, ownBlocking = false): CollisionProxy | null {
+  if (!object.geometry.boundingBox) object.geometry.computeBoundingBox();
+  const bounds = object.geometry.boundingBox;
+  if (!bounds || bounds.isEmpty()) return null;
+  const size = bounds.getSize(new THREE.Vector3());
+  const center = bounds.getCenter(new THREE.Vector3());
+  return collisionProxy(object, cabinetId, [center.x,center.y,center.z], [size.x,size.y,size.z], ownBlocking);
+}
+
+function proxyWorldBox(proxy: CollisionProxy): CollisionBox {
+  proxy.object.updateWorldMatrix(true, false);
+  return worldCollisionBox(proxy.object.matrixWorld.elements, proxy.center, proxy.half);
+}
+
+/** Get actual physical front and handle bounds rather than a cabinet-wide swinging AABB. */
+function addMeshCollisionProxies(root: THREE.Object3D, cabinetId: string, dest: CollisionProxy[]) {
+  root.traverse(child => {
+    if (!(child as THREE.Mesh).isMesh) return;
+    const proxy = meshCollisionProxy(child as THREE.Mesh, cabinetId);
+    if (proxy) dest.push(proxy);
+  });
+}
+
+// Capture fixed panel geometry even when x-ray makes it transparent.
+// L-shaped top/bottom/shelves use their two genuine legs, not the whole enclosing rectangle.
+function addFixedPanelProxies(p: GeneratedPanel, cabGroup: THREE.Group,
+  cabinetId: string, dest: CollisionProxy[]) {
+  if (p.animRole || p.category === 'hardware_visual' || p.doorAngleY !== undefined) return;
+  const ownBlocking = p.category === 'worktop' || p.category === 'filler' ||
+    p.category === 'door' || p.partKey.startsWith('exposed_gable');
+  const addBox = (x: number, z: number, w: number, d: number) => {
+    if (w <= 0 || d <= 0 || p.h <= 0) return;
+    dest.push(collisionProxy(cabGroup,cabinetId,
+      [(p.x+x+w/2)*MM,(p.y+p.h/2)*MM,(p.z+z+d/2)*MM],
+      [w*MM,p.h*MM,d*MM],ownBlocking));
+  };
+  if (p.lShape) {
+    const wing = Math.min(p.lShape.totalW,p.lShape.wingWidth ?? p.lShape.wingDepth);
+    addBox(0,0,p.lShape.totalW,p.lShape.wingDepth);
+    addBox(0,p.lShape.wingDepth,wing,p.lShape.totalD-p.lShape.wingDepth);
+  } else if (p.polygonShape && p.polygonShape.length >= 3) {
+    // Narrow conservative strips of the actual X/Z polygon; avoids blocking the
+    // entire empty rectangular corner. Works with the existing convex angled panels.
+    const pts = p.polygonShape;
+    const minX = Math.min(...pts.map(v=>v[0])), maxX = Math.max(...pts.map(v=>v[0]));
+    const steps = Math.max(1,Math.ceil((maxX-minX)/25));
+    for (let i=0;i<steps;i++) {
+      const lo=minX+(maxX-minX)*i/steps, hi=minX+(maxX-minX)*(i+1)/steps;
+      const zs: number[]=[];
+      for (let j=0;j<pts.length;j++) {
+        const [x,z]=pts[j], [nx,nz]=pts[(j+1)%pts.length];
+        if (x>=lo && x<=hi) zs.push(z);
+        if (x!==nx) for (const limit of [lo,hi]) {
+          const t=(limit-x)/(nx-x);
+          if (t>=0 && t<=1) zs.push(z+(nz-z)*t);
+        }
+      }
+      if (zs.length>1) addBox(lo,Math.min(...zs),hi-lo,Math.max(...zs)-Math.min(...zs));
+    }
+  } else {
+    addBox(0,0,p.w,p.d);
+  }
+}
+
+/** Check each incremental movement against the static cabinet and current moving fronts. */
+function stepWithFrontCollisions(
+  anim: AnimatedPartEntry, dt: number, obstacles: CollisionBox[],
+): { active: boolean; blocked: boolean } {
+  const proxies = anim.collisionProxies ?? [];
+  const step = anim.role === 'drawer' ? stepDrawerHardwareAnimation : stepDoorHardwareAnimation;
+  if (!proxies.length || !obstacles.length) return {active:step(anim,dt),blocked:false};
+
+  const startOpen=anim.currentOpen;
+  const startPress=anim.pressPhase, startBounce=anim.bouncePhase;
+  const startPos=anim.motionGroup.position.clone();
+  const startQuat=anim.motionGroup.quaternion.clone();
+  const startBoxes=proxies.map(proxyWorldBox);
+
+  const active=step(anim,dt);
+  const endOpen=anim.currentOpen;
+  const endPos=anim.motionGroup.position.clone();
+  const endQuat=anim.motionGroup.quaternion.clone();
+  const endEuler=anim.motionGroup.rotation.clone();
+  const angularTravel = startQuat.angleTo(endQuat);
+  const frontExtent = anim.hingeFrontExtentM ?? 0;
+  const pathBound=startPos.distanceTo(endPos) +
+    angularTravel*((anim.collisionRadiusM ?? 2.5) + frontExtent + 0.0005);
+  if (pathBound < 1e-8) return {active,blocked:false};
+  const endBoxes=proxies.map(proxyWorldBox);
+
+  const nearby = obstacles.filter(o=>startBoxes.some((s,i)=>nearSweep(s,endBoxes[i],o,pathBound)));
+  if (!nearby.length) return {active,blocked:false};
+  // Existing designs can contain touching or slightly intersecting geometry at
+  // rest. Permit an escape, never increase pre-existing penetration.
+  // Allow sub-millimetre contact tolerance for simplified hardware
+  // and board collision proxies without disabling collision protection.
+  const contactToleranceM = 0.0005;
+  const baseline=startBoxes.map(s=>nearby.map(o=>
+    Math.max(contactToleranceM,collisionDepth(s,o))
+  ));
+  const identity = new THREE.Quaternion();
+  const theta0 = startQuat.angleTo(identity);
+  const theta1 = endQuat.angleTo(identity);
+  const relief0 = hingeEdgeRelief(theta0, frontExtent);
+  const relief1 = hingeEdgeRelief(theta1, frontExtent);
+  const setPose=(t:number)=>{
+    anim.motionGroup.position.lerpVectors(startPos,endPos,t);
+    anim.motionGroup.quaternion.slerpQuaternions(startQuat,endQuat,t);
+    // Preserve the curved clearance path at intermediate sweep samples,
+    // not merely its linear chord between render frames.
+    const extra = hingeEdgeRelief(THREE.MathUtils.lerp(theta0,theta1,t),frontExtent) -
+      THREE.MathUtils.lerp(relief0,relief1,t);
+    if (anim.role === 'door_top_lift') {
+      anim.motionGroup.position.y -= extra;
+    } else if (anim.role !== 'drawer') {
+      anim.motionGroup.position.x -= anim.hingeSign * anim.sideX * extra;
+      anim.motionGroup.position.z -= anim.hingeSign * anim.sideZ * extra;
+    }
+  };
+  const safe=safeTravelFraction(pathBound,t=>{
+    setPose(t);
+    for (let i=0;i<proxies.length;i++) {
+      const shape=proxyWorldBox(proxies[i]);
+      for (let j=0;j<nearby.length;j++) {
+        if (collisionDepth(shape,nearby[j]) > baseline[i][j]+1e-8) return false;
+      }
+    }
+    return true;
+  });
+  setPose(safe);
+  if (safe>=1) {
+    anim.motionGroup.rotation.copy(endEuler);
+    return {active,blocked:false};
+  }
+
+  // Retain requested open/close state: another door moving out of the way
+  // automatically permits travel to continue. No busy RAF loop at a hard stop.
+  anim.currentOpen=THREE.MathUtils.lerp(startOpen,endOpen,safe);
+  anim.pressPhase=startPress;
+  anim.bouncePhase=startBounce;
+  if (anim.hingeLinks) {
+    for (const link of anim.hingeLinks) link.rotation.y=anim.rotSign*anim.currentOpen*anim.maxAngleRad*0.5;
+  }
+  if (anim.runnerMidCarrier) anim.runnerMidCarrier.position.z=anim.motionGroup.position.z*0.5;
+  return {active:false,blocked:true};
+}
+
+function hasRequestedFrontMotion(anim: AnimatedPartEntry): boolean {
+  return anim.currentOpen !== anim.targetOpen ||
+    (anim.pressPhase>0 && anim.pressPhase<1) || anim.bouncePhase>0;
+}
+
+function stepCollisionAwareFronts(
+  parts: AnimatedPartEntry[], fixed: CollisionProxy[], dt: number, openAll: boolean,
+): {active: boolean; stopped: AnimatedPartEntry[]} {
+  if (!parts.some(hasRequestedFrontMotion)) return {active:false,stopped:[]};
+  const fixedWorld: CollisionObstacle[] = fixed.map(p=>({
+    box:proxyWorldBox(p),cabinetId:p.cabinetId,ownBlocking:p.ownBlocking,
+  }));
+  const world = new Map(parts.map(p=>[p.key,(p.collisionProxies ?? []).map(proxyWorldBox)]));
+  // Close first, then let already-opening fronts proceed. When two corner leaves
+  // close together, the inner leaf moves before the handle leaf.
+  const ordered = [...parts].sort((a,b)=>{
+    const priority = frontMotionPriority(a.role==='drawer',a.targetOpen) -
+      frontMotionPriority(b.role==='drawer',b.targetOpen);
+    if (priority) return priority;
+    if (a.cabinetId===b.cabinetId && a.targetOpen===0 &&
+        a.cornerDoorOrder && b.cornerDoorOrder && a.cornerDoorOrder!==b.cornerDoorOrder) {
+      return a.cornerDoorOrder==='second' ? -1 : 1;
+    }
+    if (a.targetOpen===1 && b.targetOpen===1 && a.cabinetId===b.cabinetId &&
+        a.cornerDoorOrder && b.cornerDoorOrder && a.cornerDoorOrder!==b.cornerDoorOrder) {
+      return a.cornerDoorOrder==='lead' ? -1 : 1;
+    }
+    // Doors receive priority while opening.
+    // Drawers receive priority while closing.
+    if (a.role !== b.role) {
+      if (a.role === 'drawer' || b.role === 'drawer') {
+        const drawerFirst = a.targetOpen === 0 && b.targetOpen === 0;
+        if (a.role === 'drawer') return drawerFirst ? -1 : 1;
+        if (b.role === 'drawer') return drawerFirst ? 1 : -1;
+      }
+    }
+    return b.currentOpen-a.currentOpen;
+  });
+  let active=false;
+  let openingDoorsActive=false;
+  let closingDrawersActive=false;
+  const closeAll = parts.every(p=>p.targetOpen===0);
+  const stopped: AnimatedPartEntry[]=[];
+  for (const anim of ordered) {
+    if (!hasRequestedFrontMotion(anim)) continue;
+    // For bulk opening, let doors establish their full safe swing before
+    // drawers extend. Reverse that sequence when closing all. A blocked
+    // front never causes an endless wait, because blocked motion is inactive.
+    if (openAll && anim.role==='drawer' && anim.targetOpen===1 && openingDoorsActive) continue;
+    if (closeAll && anim.role!=='drawer' && anim.targetOpen===0 && closingDrawersActive) continue;
+    const obstacles: CollisionBox[]=[];
+    if (anim.role!=='drawer') {
+      for (const f of fixedWorld) if (f.cabinetId!==anim.cabinetId || f.ownBlocking) obstacles.push(f.box);
+    }
+    for (const other of parts) {
+      if (other.key===anim.key || (anim.role==='drawer' && other.role==='drawer')) continue;
+      obstacles.push(...(world.get(other.key) ?? []));
+    }
+    const result=stepWithFrontCollisions(anim,dt,obstacles);
+    if (result.blocked && !anim.collisionBlocked) stopped.push(anim);
+    anim.collisionBlocked=result.blocked;
+    if (result.active) {
+      active=true;
+      if (anim.role!=='drawer' && anim.targetOpen===1) openingDoorsActive=true;
+      if (anim.role==='drawer' && anim.targetOpen===0) closingDrawersActive=true;
+    }
+    world.set(anim.key,(anim.collisionProxies ?? []).map(proxyWorldBox));
+  }
+  return {active,stopped};
+}
+
 interface ExplodableEntry {
   mesh: THREE.Object3D;
   basePos: THREE.Vector3;
@@ -427,36 +690,57 @@ function createMelamineTexture(
   return tex;
 }
 
-// Rendering-only UVs based on panel dimensions and the manufacturing grain setting.
-function createTexturedPanelBox(w: number, h: number, d: number, p: GeneratedPanel) {
-  const geo = new THREE.BoxGeometry(w, h, d);
-  const texture = getUploadedBoardTexture(p.colorId);
+// Use real vertex distances and the manufacturing grain axis for every face.
+// Unlike stretching one square image over a panel, this keeps pixel density
+// constant on small drawers, tall doors, gables and shelves.
+function applyPanelGrainMapping(
+  geo: THREE.BufferGeometry,
+  p: GeneratedPanel,
+  texture: BoardTextureSize | undefined,
+  scale: BoardGrainScale,
+  shape: 'centered' | 'corner' = 'centered',
+  localOffset: GrainVec3 = [0, 0, 0],
+) {
   if (!texture || p.isTimber || p.isAluminium || p.category === 'worktop' ||
-      (p.category === 'back' && p.thickness <= 6)) return geo;
+      (p.category === 'back' && p.thickness <= 6)) return;
+  const pos = geo.getAttribute('position');
+  const normal = geo.getAttribute('normal');
   const uv = geo.getAttribute('uv');
-  const index = geo.index;
-  if (!index) return geo;
-  // BoxGeometry face order: +X/-X, +Y/-Y, +Z/-Z.
-  const sizes: [number, number][] = [[d,h],[d,h],[w,d],[w,d],[w,h],[w,h]];
-  const lengthAlongU = p.orientation === 'horizontal';
-  const grainAlongU = lengthAlongU !== (p.grain === 'cross') !== Boolean(p.swapWL);
-  for (let face = 0; face < geo.groups.length; face++) {
-    const group = geo.groups[face];
-    const [faceU, faceV] = sizes[group.materialIndex ?? face];
-    const seen = new Set<number>();
-    // The broad faces use the cutting grain; thickness edges use their long axis.
-    const isBroad = p.orientation === 'horizontal' ? face === 2 || face === 3 :
-      p.verticalFaceAxis === 'side' ? face === 0 || face === 1 : face === 4 || face === 5;
-    const targetU = isBroad ? grainAlongU : faceU > faceV;
-    for (let i = group.start; i < group.start + group.count; i++) {
-      const v = index.getX(i);
-      if (seen.has(v)) continue;
-      seen.add(v);
-      const [u2,v2] = boardFinishUV(texture, uv.getX(v), uv.getY(v), faceU, faceV, targetU);
-      uv.setXY(v,u2,v2);
-    }
+  if (!pos || !normal || !uv || pos.count !== uv.count || pos.count !== normal.count) return;
+
+  const dims: GrainVec3 = [p.w * MM, p.h * MM, p.d * MM];
+  const preferredNormal = p.orientation === 'horizontal' ? 1 : p.verticalFaceAxis === 'side' ? 0 : 2;
+  const grain = boardPanelGrainAxis(dims, preferredNormal, p.grain, Boolean(p.swapWL));
+  const phase = stableBoardPhase(p.cabinetId);
+  const origin: GrainVec3 = shape === 'corner'
+    ? [p.x * MM, (p.y + p.h) * MM, p.z * MM]
+    : [(p.x + p.w / 2) * MM, (p.y + p.h / 2) * MM, (p.z + p.d / 2) * MM];
+
+  for (let i = 0; i < pos.count; i++) {
+    // Extruded corner shelves rotate +90 degrees about X after construction.
+    // Project that same physical local coordinate system before the mesh moves.
+    const point: GrainVec3 = shape === 'corner'
+      ? [origin[0] + pos.getX(i), origin[1] - pos.getZ(i), origin[2] + pos.getY(i)]
+      : [origin[0] + localOffset[0] + pos.getX(i),
+         origin[1] + localOffset[1] + pos.getY(i),
+         origin[2] + localOffset[2] + pos.getZ(i)];
+    const n: GrainVec3 = shape === 'corner'
+      ? [normal.getX(i), -normal.getZ(i), normal.getY(i)]
+      : [normal.getX(i), normal.getY(i), normal.getZ(i)];
+    const [u, v] = boardGrainUV(texture, point, dominantAxis(n), grain, dims, scale, phase);
+    uv.setXY(i, u, v);
   }
   uv.needsUpdate = true;
+}
+
+function createTexturedPanelBox(
+  w: number, h: number, d: number, p: GeneratedPanel,
+  texture: BoardTextureSize | undefined,
+  scale: BoardGrainScale,
+  localOffset: GrainVec3 = [0, 0, 0],
+) {
+  const geo = new THREE.BoxGeometry(w, h, d);
+  applyPanelGrainMapping(geo, p, texture, scale, 'centered', localOffset);
   return geo;
 }
 
@@ -588,9 +872,22 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
 
   const [exploded, setExploded] = useState(false);
   const [xray, setXray] = useState(false);
+  const [inspectInside, setInspectInside] = useState(false);
   const [showRoomWalls, setShowRoomWalls] = useState(true);
   const [lightingPreset, setLightingPreset] = useState<LightingPreset>('studio');
   const [presentationFloor, setPresentationFloor] = useState<PresentationFloor>('tiles');
+  const [grainScale, setGrainScale] = useState<BoardGrainScale>(() => {
+    try {
+      const saved = window.localStorage.getItem('cabinetora:board-grain-scale');
+      if (saved === 'fine' || saved === 'natural' || saved === 'large') return saved;
+    } catch { /* optional visual preference only */ }
+    return 'natural';
+  });
+  const cycleGrainScale = () => {
+    const next = grainScale === 'natural' ? 'fine' : grainScale === 'fine' ? 'large' : 'natural';
+    setGrainScale(next);
+    try { window.localStorage.setItem('cabinetora:board-grain-scale', next); } catch { /* optional */ }
+  };
   const [allOpen, setAllOpen] = useState(false);
   const [underneathView, setUnderneathView] = useState(false);
   const [presentationHint, setPresentationHint] = useState<string | null>(null);
@@ -619,6 +916,10 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
   const isRecordingRef = useRef(false);
   const onSelectRef = useRef(onSelectCabinet);
   const animatedPartsRef = useRef<AnimatedPartEntry[]>([]);
+  const fixedCollisionRef = useRef<CollisionProxy[]>([]);
+  const allOpenRef = useRef(false);
+  const inspectInsideRef = useRef(false);
+  const collisionHintTimeRef = useRef(-Infinity);
   const explodablesRef = useRef<ExplodableEntry[]>([]);
   const requestRenderRef = useRef<() => void>(() => {});
   const takeScreenshotRef = useRef<(aspect: '16:9' | '9:16') => void>(() => {});
@@ -947,12 +1248,22 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
           }
         }
 
-        // Animate open/close doors and drawers using selected hinge & runner kinematics
-        for (const anim of animatedPartsRef.current) {
-          if (anim.role === 'drawer') {
-            if (stepDrawerHardwareAnimation(anim, dt)) needsAnother = true;
-          } else {
-            if (stepDoorHardwareAnimation(anim, dt)) needsAnother = true;
+        // Use assembled geometry. Freeze requested movement while the parts
+        // are exploded; resume safely when the cabinet returns to its real position.
+        if (explodedCurrent <= 0.000001 && explodedTargetRef.current === 0) {
+          const fronts = stepCollisionAwareFronts(animatedPartsRef.current,
+            fixedCollisionRef.current, dt, allOpenRef.current);
+          if (fronts.active) needsAnother = true;
+          if (fronts.stopped.length && !inspectInsideRef.current &&
+              now - collisionHintTimeRef.current > 1400) {
+            collisionHintTimeRef.current = now;
+            const stopped = fronts.stopped[0];
+            if (hintTimerRef.current) window.clearTimeout(hintTimerRef.current);
+            const at = stopped.role === 'drawer'
+              ? Math.round(stopped.currentOpen * stopped.drawerTravelM * 1000) + ' mm'
+              : Math.round(THREE.MathUtils.radToDeg(stopped.currentOpen * stopped.maxAngleRad)) + '°';
+            setPresentationHint(`${stopped.label}: limited at ${at} by a nearby cabinet or front. Use Inspect Inside to view contents.`);
+            hintTimerRef.current = window.setTimeout(() => setPresentationHint(null), 3200);
           }
         }
 
@@ -1360,7 +1671,14 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
       raycaster.setFromCamera(pointer, camera);
 
-      const hits = raycaster.intersectObjects(clickableMeshes, false);
+      const hits = raycaster.intersectObjects(clickableMeshes, false).filter(hit => {
+        // Three.js raycasting can hit a mesh whose parent group is hidden.
+        // In inspection mode let users pick the visible internal parts.
+        for (let node: THREE.Object3D | null = hit.object; node; node = node.parent) {
+          if (!node.visible) return false;
+        }
+        return true;
+      });
       if (hits.length === 0) {
         if (!presentationRef.current) onSelectRef.current(null);
         return;
@@ -1403,6 +1721,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
               sibling.targetOpen = 0;
             }
 
+            entry.collisionBlocked = false;
             entry.targetOpen = nextVal;
             if (nextVal === 1 && entry.hingeType === 'push_tip_on' && entry.currentOpen < 0.04) {
               entry.pressPhase = 0.001;
@@ -1421,6 +1740,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
           }
 
           const nextVal = entry.targetOpen > 0.5 ? 0 : 1;
+          entry.collisionBlocked = false;
           entry.targetOpen = nextVal;
           if (entry.role === 'drawer') {
             const action =
@@ -1617,10 +1937,16 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       animatedPartsRef.current.map((a) => [a.key, a.targetOpen]),
     );
     animatedPartsRef.current = [];
+    fixedCollisionRef.current = [];
     explodablesRef.current = [];
 
     const maxAniso = renderer.capabilities.getMaxAnisotropy();
     const colorMap = buildColorLookupMap(colors);
+    const boardTextureSize = (colorId: string): BoardTextureSize | undefined => {
+      const col = colorMap.get(colorId) ?? colors[0];
+      if (!col) return undefined;
+      return getUploadedBoardTexture(col.id) ?? (col.isWoodgrain ? { width: 256, height: 256 } : undefined);
+    };
 
     const getBoardMaterial = (
       colorId: string,
@@ -1639,8 +1965,10 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
         const boardTex = createMelamineTexture(col.hex, col.isWoodgrain, Math.min(maxAniso, 8));
         tex = boardTex;
         texCache.set(texKey, boardTex);
-        if (uploaded) {
+        if (col.isWoodgrain || uploaded) {
           boardTex.wrapS = boardTex.wrapT = THREE.MirroredRepeatWrapping;
+        }
+        if (uploaded) {
           const image = new Image();
           image.onload = () => {
             if (sceneObjectsRef.current !== obj || texCache.get(texKey) !== boardTex) return;
@@ -2316,6 +2644,8 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       const cabBotYM = (cab.elevation + fp.kickplateHeight) * MM;
       const cabTopYM = (cab.elevation + fp.kickplateHeight + cab.height) * MM;
       const cabMidYM = (cabBotYM + cabTopYM) / 2;
+
+      // Collision obstacles use actual physical cabinet panels.
       const extFronts = panels.filter((pp) => pp.partKey.startsWith('drawer_front_'));
       const intFronts = panels.filter((pp) => pp.partKey.startsWith('int_drawer_front_'));
       const hasExtDrawers = extFronts.length > 0;
@@ -2466,10 +2796,12 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
           maxZ: number;
           sideDepthM: number;
           isInternal: boolean;
+          collisionProxies: CollisionProxy[];
         }
       >();
 
       for (const p of panels) {
+        addFixedPanelProxies(p, cabGroup, cab.id, fixedCollisionRef.current);
         if (p.category === 'plinth' && !visibility.plinthBox) continue;
         if (p.category === 'kickplate' && !visibility.kickplate) continue;
         if (p.category === 'cleat' && (!visibility.cleats || cab.cleatConfig?.visible === false)) continue;
@@ -2511,10 +2843,11 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
                       isOuterOpaqueXray,
                     );
 
+        const finishTexture = boardTextureSize(p.colorId);
         const buildDoorNode = (): THREE.Object3D => {
           const style = p.doorStyle ?? 'solid_wood';
           if (style === 'solid_wood') {
-            const boxGeo = createTexturedPanelBox(w, h, d, p);
+            const boxGeo = createTexturedPanelBox(w, h, d, p, finishTexture, grainScale);
             const m = new THREE.Mesh(boxGeo, mats);
             m.castShadow = !isOuterOpaqueXray;
             m.receiveShadow = true;
@@ -2534,7 +2867,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
             [0, -h / 2 + stileW / 2, Math.max(0.01, w - 2 * stileW), stileW, d],
           ];
           for (const [px, py, bw, bh, bd] of parts) {
-            const barGeo = isAlu ? new THREE.BoxGeometry(bw, bh, bd) : createTexturedPanelBox(bw, bh, bd, p);
+            const barGeo = isAlu ? new THREE.BoxGeometry(bw, bh, bd) : createTexturedPanelBox(bw, bh, bd, p, finishTexture, grainScale, [px, py, 0]);
             const bar = new THREE.Mesh(barGeo, frameMat);
             bar.position.set(px, py, 0);
             bar.castShadow = !isOuterOpaqueXray;
@@ -2575,10 +2908,13 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
           shape.closePath();
           geo = new THREE.ExtrudeGeometry(shape, { depth: h, bevelEnabled: false });
         } else {
-          geo = createTexturedPanelBox(w, h, d, p);
+          geo = createTexturedPanelBox(w, h, d, p, finishTexture, grainScale);
         }
 
         if (p.lShape || p.polygonShape) {
+          if (p.lShape || (p.polygonShape && p.polygonShape.length >= 3)) {
+            applyPanelGrainMapping(geo, p, finishTexture, grainScale, 'corner');
+          }
           const mesh = new THREE.Mesh(geo, mats);
           mesh.castShadow = !isOuterOpaqueXray;
           mesh.receiveShadow = true;
@@ -2676,6 +3012,17 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
             );
           }
 
+          // Each moving front has its own true oriented box. Include the
+          // protruding handle meshes, but not the concealed hinge mechanism.
+          const collisionProxies = [
+            collisionProxy(doorVisual, cab.id, [0,0,0], [w,h,d]),
+          ];
+          for (const child of hingeMotionGroup.children) {
+            if (child !== doorVisual) addMeshCollisionProxies(child,cab.id,collisionProxies);
+          }
+          const collisionRadiusM = (p.animRole === 'door_top_lift'
+            ? Math.hypot(Math.abs(localCY)+h/2, Math.abs(localCZ)+d/2)
+            : Math.hypot(Math.abs(localCX)+w/2, Math.abs(localCZ)+d/2)) + 0.12;
           const isTopLiftDoor = p.animRole === 'door_top_lift';
           const rotSign =
             p.animRole === 'door_left' ||
@@ -2710,6 +3057,9 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
           const maxAngleRad = THREE.MathUtils.degToRad(maxAngleDeg);
           const maxThrowZ = hingeType === 'corner_165' ? 0.014 : 0.004;
           const maxClearX = hingeType === 'corner_165' ? 0.006 : 0.002;
+          // The special angled door carrier may already put its axis on its
+          // front face (extent zero). Use actual local panel coordinates.
+          const hingeFrontExtentM = Math.max(0, isZDoor ? localCX + w/2 : localCZ + d/2);
           const hingeLinks: THREE.Mesh[] = [];
 
           // Render pneumatic telescopic gas struts for down-to-top lift doors
@@ -2923,7 +3273,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
             }
           }
 
-          const openState = prevOpenMap.get(animKey) ?? (allOpen ? 1 : 0);
+          const openState = prevOpenMap.get(animKey) ?? (allOpenRef.current ? 1 : 0);
           const animEntry: AnimatedPartEntry = {
             key: animKey,
             role: p.animRole,
@@ -2935,8 +3285,10 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
             group: doorPivot,
             motionGroup: hingeMotionGroup,
             targetOpen: openState,
-            currentOpen: openState,
-            pressPhase: openState > 0.5 ? 1 : 0,
+            // Rebuilds must start at a safe closed pose, then replay desired
+            // opening through the collision sweep rather than teleport open.
+            currentOpen: 0,
+            pressPhase: 0,
             bouncePhase: 0,
             baseZ: pivotZ,
             rotSign,
@@ -2948,10 +3300,14 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
             maxAngleRad,
             maxThrowZ,
             maxClearX,
+            hingeFrontExtentM,
             drawerTravelM: 0,
             hingeLinks: hingeLinks.length > 0 ? hingeLinks : undefined,
+            collisionProxies,
+            collisionRadiusM,
           };
           applyDoorTransform(animEntry, 0, 0);
+          doorPivot.visible = !inspectInsideRef.current;
           animatedPartsRef.current.push(animEntry);
 
           if (p.doorAngleY !== undefined) {
@@ -3000,6 +3356,10 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
           clickableMeshes.push(mesh);
           carrier.add(mesh);
           cabGroup.add(carrier);
+          const staticProxy = meshCollisionProxy(mesh,cab.id,
+            p.category === 'filler' || p.category === 'worktop' ||
+            p.category === 'door' || p.partKey.startsWith('exposed_gable'));
+          if (staticProxy) fixedCollisionRef.current.push(staticProxy);
           explodablesRef.current.push({
             mesh: carrier,
             basePos: carrier.position.clone(),
@@ -3028,6 +3388,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
               maxZ: -Infinity,
               sideDepthM: 0.42,
               isInternal: p.partKey.startsWith('int_drawer_'),
+              collisionProxies: [],
             };
             drawerMeta.set(animKey, meta);
           }
@@ -3075,6 +3436,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
               curveSegments: 8,
             });
             grooveGeo.translate(0, 0, -d / 2);
+            applyPanelGrainMapping(grooveGeo, p, finishTexture, grainScale);
             const faceMat = getBoardMaterial(p.colorId, isOuterOpaqueXray, false);
             const edgeMat = getBoardMaterial(
               p.edging.colorId || p.colorId,
@@ -3105,6 +3467,8 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
               addHandleToGroup(frontGrp, cab, p.partKey, w, h, d, 'drawer', 0, 0, 0);
             }
             meta.motionGrp.add(frontGrp);
+            // Drawer fronts and handles also block doors when extended.
+            addMeshCollisionProxies(frontGrp,cab.id,meta.collisionProxies);
             explodablesRef.current.push({
               mesh: frontGrp,
               basePos: frontGrp.position.clone(),
@@ -3113,6 +3477,8 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
           } else {
             drawerMesh.position.set(cx, cy, cz);
             meta.motionGrp.add(drawerMesh);
+            const drawerProxy = meshCollisionProxy(drawerMesh,cab.id);
+            if (drawerProxy) meta.collisionProxies.push(drawerProxy);
             const subExpDir =
               p.partKey.includes('_side_l_') || p.partKey.startsWith('int_drawer_l_')
                 ? new THREE.Vector3(-0.2, 0, 0)
@@ -3426,7 +3792,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
           explodeDir: dGrpExpDir,
         });
 
-        const openState = prevOpenMap.get(animKey) ?? (allOpen ? 1 : 0);
+        const openState = prevOpenMap.get(animKey) ?? (allOpenRef.current ? 1 : 0);
         const railLen = Math.max(0.18, meta.sideDepthM);
         const drawerTravelM =
           runnerType === 'ball_bearing_full'
@@ -3579,7 +3945,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
           }
         }
 
-        const initialTravel = openState * drawerTravelM;
+        const initialTravel = 0; // Replay opening safely after rebuild.
         meta.motionGrp.position.set(0, 0, initialTravel);
         if (runnerMidCarrier) {
           runnerMidCarrier.position.z = initialTravel * 0.5;
@@ -3665,7 +4031,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
           group: meta.dGrp,
           motionGroup: meta.motionGrp,
           targetOpen: openState,
-          currentOpen: openState,
+          currentOpen: 0,
           pressPhase: 0,
           bouncePhase: 0,
           baseZ: 0,
@@ -3680,6 +4046,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
           maxClearX: 0,
           drawerTravelM,
           runnerMidCarrier,
+          collisionProxies: meta.collisionProxies,
         });
       }
 
@@ -4054,13 +4421,28 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
       seamLineMat.dispose();
       seamLineXrayMat.dispose();
     };
-  }, [allOpen, colors, presentationMode, run, selectedCabinetId, sheetSettings, showRoomWalls, theme, visibility, xray]);
+  }, [colors, grainScale, presentationMode, run, selectedCabinetId, sheetSettings, showRoomWalls, theme, visibility, xray]);
+
+  const toggleInspectInside = () => {
+    const next = !inspectInsideRef.current;
+    inspectInsideRef.current = next;
+    setInspectInside(next);
+    for (const anim of animatedPartsRef.current) {
+      if (anim.role !== 'drawer') anim.group.visible = !next;
+    }
+    requestRenderRef.current();
+    showToastHint(next
+      ? 'Inspect Inside: movable doors hidden for viewing only'
+      : 'Doors visible — collision-safe movement restored');
+  };
 
   // Trigger Open All / Close All
   const toggleAllOpen = () => {
-    const next = !allOpen;
+    const next = !allOpenRef.current;
+    allOpenRef.current = next;
     setAllOpen(next);
     for (const anim of animatedPartsRef.current) {
+      anim.collisionBlocked = false;
       anim.targetOpen = next ? 1 : 0;
       if (next && anim.hingeType === 'push_tip_on' && anim.currentOpen < 0.04) {
         anim.pressPhase = 0.001;
@@ -4126,6 +4508,12 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
               {presentationHint ?? 'Tap any door or drawer to open / close'}
             </div>
           )}
+          {!presentationMode && presentationHint && (
+            <div role="status" title={presentationHint}
+              className="pointer-events-auto max-w-[220px] sm:max-w-md px-3 py-2 rounded-xl bg-zinc-900 text-white text-[11px] border border-zinc-700 shadow-sm">
+              {presentationHint}
+            </div>
+          )}
         </div>
 
         {presentationMode && (
@@ -4165,6 +4553,21 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
 
             <button
               type="button"
+              onClick={toggleInspectInside}
+              aria-pressed={inspectInside}
+              title="Temporarily hide moving door leaves to see shelves, rails and internal drawers. Does not alter the design."
+              className={`inline-flex items-center gap-1.5 min-h-[40px] px-3 py-1.5 rounded-xl text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                inspectInside
+                  ? 'bg-teal-700 text-white'
+                  : 'hover:bg-zinc-100 dark:hover:bg-zinc-800'
+              }`}
+            >
+              <Eye className="w-3.5 h-3.5" />
+              <span>{inspectInside ? 'Show Doors' : 'Inspect Inside'}</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => setShowRoomWalls((v) => !v)}
               className={`inline-flex items-center gap-1.5 min-h-[40px] px-3 py-1.5 rounded-xl text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer ${
                 showRoomWalls
@@ -4197,6 +4600,15 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
             >
               <Square className="w-3.5 h-3.5" />
               <span className="capitalize">{presentationFloor} Floor</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={cycleGrainScale}
+              className="inline-flex items-center gap-1.5 min-h-[40px] px-3 py-1.5 rounded-xl text-xs font-medium hover:bg-[#F5F7FA] dark:hover:bg-[#1A2942] whitespace-nowrap shrink-0 cursor-pointer"
+              title="Change visual grain scale without changing cutting dimensions"
+            >
+              <span className="capitalize">Grain: {grainScale}</span>
             </button>
 
             <button
@@ -4349,12 +4761,36 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
 
             <button
               type="button"
+              onClick={toggleInspectInside}
+              aria-pressed={inspectInside}
+              title="Temporarily hide moving door leaves to see shelves, rails and internal drawers. Does not alter the design."
+              className={`inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-xl text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                inspectInside
+                  ? 'bg-teal-700 text-white'
+                  : 'hover:bg-zinc-100 dark:hover:bg-zinc-800'
+              }`}
+            >
+              <Eye className="w-3.5 h-3.5" />
+              <span>{inspectInside ? 'Show Doors' : 'Inspect Inside'}</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => recenterCameraRef.current()}
               className="inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-xl text-xs font-medium hover:bg-zinc-100 dark:hover:bg-zinc-800 whitespace-nowrap shrink-0 cursor-pointer"
               title="Reset camera framing"
             >
               <Maximize2 className="w-3.5 h-3.5" />
               <span>Fit</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={cycleGrainScale}
+              className="inline-flex items-center gap-1.5 min-h-[40px] px-3 py-1.5 rounded-xl text-xs font-medium hover:bg-[#F5F7FA] dark:hover:bg-[#1A2942] whitespace-nowrap shrink-0 cursor-pointer"
+              title="Change visual grain scale without changing cutting dimensions"
+            >
+              <span className="capitalize">Grain: {grainScale}</span>
             </button>
 
             <div className="h-5 w-px bg-zinc-200 dark:bg-zinc-700 mx-0.5 shrink-0" />

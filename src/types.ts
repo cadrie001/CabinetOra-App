@@ -1127,7 +1127,28 @@ export interface HandleDrillingEntry {
   notes: string;
 }
 
+export interface HingeBoringSpec {
+  partId: string;
+  partKey: string;
+  runName: string;
+  finishedWidthMm: number;
+  finishedHeightMm: number;
+  rawWidthW: number;
+  rawLengthL: number;
+  frontHingeSide: 'left' | 'right' | null;
+  edgeToCentreMm: number | null;
+  status: 'ready' | 'review' | 'manual';
+  holes: {
+    number: number;
+    xFromBackLeftMm: number;
+    yFromBottomMm: number;
+    yFromTopMm: number;
+  }[];
+  notes: string[];
+}
+
 export interface HingeSpecEntry {
+  boring?: HingeBoringSpec;
   cabinetId: string;
   cabinetName: string;
   doorLabel: string;

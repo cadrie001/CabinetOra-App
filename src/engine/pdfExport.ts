@@ -1,3 +1,4 @@
+import { BORING_DATUM, BORING_CHECK, hingeBoringLines } from './hingeBoring';
 import { jsPDF } from 'jspdf';
 import {
   CompanyProfile,
@@ -465,22 +466,32 @@ export function buildCuttingAndOptimiserPDFDoc(
 
   // Hinge Specifications & Cup Positions
   if (report.hingeSchedule.length > 0) {
-    checkPage(20);
-    doc.setFontSize(10.5);
+    checkPage(24);
+    doc.setFontSize(11);
     doc.setTextColor(24, 24, 27);
-    doc.text('Manufacturer Hinge Specifications & Cup Positions', 12, y);
-    y += 5.5;
-    doc.setFontSize(7.4);
-    for (const h of report.hingeSchedule) {
-      checkPage(6);
+    doc.text('Door Hinge Boring Schedule', 12, y);
+    y += 6;
+    const boringParagraph = (text: string, bold = false) => {
+      doc.setFont('helvetica', bold ? 'bold' : 'normal');
+      doc.setFontSize(8);
       doc.setTextColor(30, 30, 35);
-      doc.text(
-        `• ${h.cabinetName} · ${h.doorLabel} (${h.doorWidthMm}×${h.doorHeightMm}mm, ~${h.estimatedWeightKg}kg): ${h.qty}× ${h.modelName} · Ø${h.cupDiameterMm} K=${h.cupSetbackMm}mm · Plate: ${h.mountingPlateSpec} · Y: [${h.hingePositionsFromBottomMm.join(', ')}]mm`,
-        14,
-        y,
-      );
-      y += 4.6;
+      for (const line of doc.splitTextToSize(text, pageW - 28) as string[]) {
+        checkPage(5);
+        doc.text(line, 14, y);
+        y += 4.2;
+      }
+    };
+    boringParagraph(BORING_DATUM);
+    boringParagraph(BORING_CHECK);
+    for (const h of report.hingeSchedule) {
+      checkPage(20);
+      y += 2;
+      boringParagraph(`${h.boring?.runName ?? ''} / ${h.cabinetName} / ${h.doorLabel}`, true);
+      boringParagraph(`${h.qty} x ${h.modelName}; plate: ${h.mountingPlateSpec}`);
+      for (const line of hingeBoringLines(h)) boringParagraph(line);
+      y += 2;
     }
+    doc.setFont('helvetica', 'normal');
     y += 3;
   }
 
@@ -774,7 +785,7 @@ export function exportQuotePDF(
   doc.text(orgName, textX, 10);
   doc.setTextColor(255, 255, 255);
   doc.setFontSize(16);
-  doc.text('QUOTATION', textX, 19);
+  doc.text('INTERNAL COSTING', textX, 19);
   const contactLine = formatCompanyContactLine(company);
   if (contactLine) {
     doc.setFontSize(7.8);
@@ -915,5 +926,5 @@ export function exportQuotePDF(
     284,
   );
 
-  doc.save(`${project.name.replace(/\s+/g, '_')}_Quote_ZAR.pdf`);
+  doc.save(`${project.name.replace(/\s+/g, '_')}_Internal_Costing_ZAR.pdf`);
 }

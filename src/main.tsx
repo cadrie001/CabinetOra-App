@@ -14,8 +14,17 @@ import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import './index.css';
 
 // Register offline-first service worker for web/PWA only (Capacitor bundles assets natively)
-if (!Capacitor.isNativePlatform()) {
+const isCloudShellPreview =
+  window.location.hostname.endsWith('.cloudshell.dev');
+
+if (!Capacitor.isNativePlatform() && !isCloudShellPreview) {
   registerSW({ immediate: true });
+} else if (isCloudShellPreview && 'serviceWorker' in navigator) {
+  void navigator.serviceWorker.getRegistrations()
+    .then(registrations => Promise.all(
+      registrations.map(registration => registration.unregister())
+    ))
+    .catch(console.warn);
 }
 
 createRoot(document.getElementById('root')!).render(

@@ -44,6 +44,7 @@ import {
   recommendHandleFinishForBoard,
 } from '../data/hardwareCatalog';
 import { buildColorLookupMap } from '../data/pgBisonColors';
+import { boardPanelGrainAxis } from '../data/extraBoardTextures';
 import {
   HANDLE_COLOR_OPTIONS,
   WALL_PAINT_SWATCHES,
@@ -87,6 +88,7 @@ import {
 } from '../types';
 import { formatDim, formatDimValue, formatDimsPair, formatDimsTriple } from '../utils/units';
 import { ColorTargetRole } from './ColorLibraryModal';
+import { getEqualDrawerSlotHeights } from '../engine/drawerSizing';
 import { DimensionInput, NumberInput } from './DimensionInput';
 
 interface InspectorSheetProps {
@@ -132,6 +134,10 @@ export const InspectorSheet: React.FC<InspectorSheetProps> = ({
   onApplyBackSpecToProject,
 }) => {
   const [tab, setTab] = useState<InspectorTab>('dims');
+  const [drawerSizingWarning, setDrawerSizingWarning] = useState<{
+    cabinetId: string;
+    message: string;
+  } | null>(null);
   const [paintBrand, setPaintBrand] = useState<'All' | PaintBrand>('Dulux');
   const [worktopFilter, setWorktopFilter] = useState<string>('all');
   const [showBackComparison, setShowBackComparison] = useState<boolean>(true);
@@ -582,7 +588,10 @@ export const InspectorSheet: React.FC<InspectorSheetProps> = ({
       materials: { ...prev.materials, ...partial },
     }));
 
-  const minDrawers = cabinet.type === 'drawer' || cabinet.type === 'chest' ? 2 : 0;
+  const isDrawerCarcass = cabinet.type === 'drawer' || cabinet.type === 'chest';
+  // Keep any existing doors editable in unusual mixed saved designs.
+  const drawerOnly = isDrawerCarcass && cabinet.doorCount === 0;
+  const minDrawers = isDrawerCarcass ? 2 : 0;
   const maxDrawers =
     cabinet.type === 'wardrobe'
       ? 4
@@ -590,25 +599,269 @@ export const InspectorSheet: React.FC<InspectorSheetProps> = ({
         ? 5
         : 6;
 
-  const setDrawerCount = (rawCount: number) => {
+  const setDrawerCount = (rawCount: number, equalise = false) => {
     let clamped = Math.max(minDrawers, Math.min(maxDrawers, rawCount));
-    // For base/wardrobe where drawers are optional, enforce minimum 2 when enabled (0 or 2..N)
     if (minDrawers === 0 && clamped === 1) {
       clamped = rawCount > cabinet.drawerCount ? 2 : 0;
     }
-    const equalH =
-      cabinet.type === 'drawer' || cabinet.type === 'chest'
-        ? Math.max(110, Math.round(cabinet.height / Math.max(1, clamped)))
-        : 180;
-    const nextHeights = Array.from(
-      { length: clamped },
-      (_, i) =>
-        cabinet.type === 'drawer' || cabinet.type === 'chest'
-          ? equalH
-          : cabinet.drawerHeights[i] ?? 180,
-    );
+    if (clamped === cabinet.drawerCount && !equalise) return;
+    const nextHeights = getEqualDrawerSlotHeights(cabinet, clamped);
+    if (!nextHeights) {
+      setDrawerSizingWarning({
+        cabinetId: cabinet.id,
+        message: 'Not enough height for that many equal drawers with the current board thickness and clearances. Increase carcass height or select fewer drawers.',
+      });
+      return;
+    }
+    setDrawerSizingWarning(null);
     patch({ drawerCount: clamped, drawerHeights: nextHeights });
   };
+
+  const renderDrawerControls = () => (
+    <>
+            {/* Drawers */}
+            <div className="pt-2 border-t border-zinc-100 dark:border-zinc-800 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">
+                  Drawers ({cabinet.drawerCount})
+                  <span className="ml-1.5 text-[10px] font-normal text-zinc-500">
+                    {cabinet.type === 'wardrobe'
+                      ? 'Off or 2–4'
+                      : cabinet.type === 'drawer'
+                        ? '2–5'
+                        : cabinet.type === 'base' || cabinet.type === 'sink'
+                          ? 'Off or 2–5'
+                          : `${minDrawers}–${maxDrawers}`}
+                  </span>
+                </span>
+                <div className="flex items-center gap-1">
+                  {minDrawers === 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setDrawerCount(0)}
+                      className={`h-8 px-2 rounded-lg border text-[11px] font-medium cursor-pointer ${
+                        cabinet.drawerCount === 0
+                          ? 'bg-zinc-900 text-white border-zinc-900 dark:bg-amber-500 dark:text-zinc-950'
+                          : 'border-zinc-200 dark:border-zinc-700'
+                      }`}
+                    >
+                      Off
+                    </button>
+                  )}
+                  {(cabinet.type === 'wardrobe'
+                    ? [2, 3, 4]
+                    : cabinet.type === 'chest'
+                      ? [2, 3, 4, 5, 6]
+                      : [2, 3, 4, 5]
+                  ).map((n) => (
+                    <button
+                      key={n}
+                      type="button"
+                      onClick={() => setDrawerCount(n)}
+                      className={`h-8 w-8 rounded-lg border text-xs font-mono font-semibold cursor-pointer ${
+                        cabinet.drawerCount === n
+                          ? 'bg-zinc-900 text-white border-zinc-900 dark:bg-amber-500 dark:text-zinc-950'
+                          : 'border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                      }`}
+                    >
+                      {n}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {drawerSizingWarning?.cabinetId === cabinet.id && (
+                <p role="alert" className="text-xs text-amber-700 dark:text-amber-400">
+                  {drawerSizingWarning.message}
+                </p>
+              )}
+              {cabinet.drawerCount > 0 && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setDrawerCount(cabinet.drawerCount, true)}
+                    className="w-full min-h-[36px] px-3 rounded-lg border border-zinc-200 dark:border-zinc-700 text-xs font-semibold cursor-pointer hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                  >
+                    Equalise all drawers
+                  </button>
+                  <p className="text-[10px] text-zinc-500">
+                    Changing drawer count redistributes the bank into equal slots. Front clearances are deducted automatically; individual heights can still be edited below.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => patch({ drawersExternal: !cabinet.drawersExternal })}
+                    className="w-full min-h-[40px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-medium flex items-center justify-between cursor-pointer"
+                  >
+                    <span>Drawer Mounting</span>
+                    <span className="text-amber-600 dark:text-amber-400">
+                      {cabinet.drawersExternal ? 'External Fronts' : 'Internal (Groove Pulls)'}
+                    </span>
+                  </button>
+                  {(() => {
+                    const fronts = generateCabinetPanels(cabinet, run, colors).filter((p) =>
+                      /^(?:int_)?drawer_front_/.test(p.partKey) &&
+                      Boolean(colorMap.get(p.colorId)?.isWoodgrain));
+                    if (!fronts.length) return null;
+                    const directionOf = (p: (typeof fronts)[number]) =>
+                      p.grain === 'none' ? 'unlocked' :
+                        boardPanelGrainAxis([p.w, p.h, p.d], 2, p.grain, Boolean(p.swapWL)) === 0
+                          ? 'horizontal' : 'vertical';
+                    const active = fronts.every((p) => directionOf(p) === 'horizontal') ? 'horizontal'
+                      : fronts.every((p) => directionOf(p) === 'vertical') ? 'vertical' : 'mixed';
+                    return (
+                      <div className="space-y-1.5">
+                        <label className="block text-[11px] font-medium text-zinc-500">Drawer front grain</label>
+                        <div className="grid grid-cols-2 gap-1.5">
+                          {(['horizontal', 'vertical'] as const).map((direction) => (
+                            <button
+                              key={direction}
+                              type="button"
+                              onClick={() => onUpdateCabinet(cabinet.id, (prev) => {
+                                const overrides = { ...(prev.partOverrides ?? {}) };
+                                for (const p of fronts) {
+                                  const cross = (direction === 'horizontal') !== Boolean(p.swapWL);
+                                  overrides[p.partKey] = { ...overrides[p.partKey], grain: cross ? 'cross' : 'lengthwise' };
+                                }
+                                return { ...prev, partOverrides: overrides };
+                              })}
+                              className={`h-9 rounded-lg border text-xs font-medium capitalize cursor-pointer ${active === direction
+                                ? 'bg-zinc-900 text-white border-zinc-900 dark:bg-amber-500 dark:text-zinc-950'
+                                : 'border-zinc-200 dark:border-zinc-700'}`}
+                            >
+                              {direction}
+                            </button>
+                          ))}
+                        </div>
+                        <p className="text-[10px] text-zinc-500">Also updates the cutting-list grain direction.</p>
+                      </div>
+                    );
+                  })()}
+                  {!cabinet.drawersExternal && (() => {
+                    const tc = cabinet.materials.carcassThickness;
+                    const divCount = Math.max(0, Math.min(3, cabinet.dividers));
+                    const bayW = Math.round((cabinet.width - 2 * tc - divCount * tc) / (divCount + 1));
+                    const mode = cabinet.internalDrawerWidthMode ?? 'full';
+                    const defaultPartialW = Math.max(220, Math.min(bayW - 120, Math.round((bayW - tc) / 2)));
+                    return (
+                      <div className="space-y-2 rounded-xl bg-zinc-50 dark:bg-zinc-800/50 border border-zinc-200 dark:border-zinc-700 p-2.5">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] font-medium text-zinc-700 dark:text-zinc-300">
+                            Internal Bank Width
+                          </span>
+                          <span className="text-[10px] font-mono text-zinc-500">
+                            Bay {bayW}mm
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => patch({ internalDrawerWidthMode: 'full' })}
+                            className={`min-h-[36px] px-2 rounded-lg border text-[11px] font-medium cursor-pointer ${
+                              mode === 'full'
+                                ? 'bg-zinc-900 text-white border-zinc-900 dark:bg-amber-500 dark:text-zinc-950'
+                                : 'border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800'
+                            }`}
+                          >
+                            Full Width (+ Top Shelf)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              patch({
+                                internalDrawerWidthMode: 'partial',
+                                internalDrawerWidth:
+                                  cabinet.internalDrawerWidth ?? defaultPartialW,
+                                internalDrawerSide: cabinet.internalDrawerSide ?? 'left',
+                              })
+                            }
+                            className={`min-h-[36px] px-2 rounded-lg border text-[11px] font-medium cursor-pointer ${
+                              mode === 'partial'
+                                ? 'bg-zinc-900 text-white border-zinc-900 dark:bg-amber-500 dark:text-zinc-950'
+                                : 'border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800'
+                            }`}
+                          >
+                            Partial (+ Side &amp; Top)
+                          </button>
+                        </div>
+
+                        {mode === 'partial' && (
+                          bayW < 360 ? (
+                            <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                              Bay width ({bayW}mm) is under 360mm, so drawers default to full bay width with a top shelf.
+                            </p>
+                          ) : (
+                            <div className="grid grid-cols-2 gap-2 pt-0.5">
+                              <div>
+                                <label className="block text-[10px] text-zinc-500 mb-0.5">
+                                  Bank Width ({unit})
+                                </label>
+                                <DimensionInput
+                                  valueMm={cabinet.internalDrawerWidth ?? defaultPartialW}
+                                  unit={unit}
+                                  minMm={220}
+                                  maxMm={Math.max(240, bayW - 120)}
+                                  onChangeMm={(v) => patch({ internalDrawerWidth: v })}
+                                  className="w-full h-9 px-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-xs font-mono tabular-nums"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[10px] text-zinc-500 mb-0.5">
+                                  Bank Position
+                                </label>
+                                <div className="grid grid-cols-2 gap-1">
+                                  {(['left', 'right'] as const).map((side) => (
+                                    <button
+                                      key={side}
+                                      type="button"
+                                      onClick={() => patch({ internalDrawerSide: side })}
+                                      className={`h-9 rounded-lg border text-[11px] font-medium capitalize cursor-pointer ${
+                                        (cabinet.internalDrawerSide ?? 'left') === side
+                                          ? 'bg-zinc-900 text-white border-zinc-900 dark:bg-amber-500 dark:text-zinc-950'
+                                          : 'border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800'
+                                      }`}
+                                    >
+                                      {side}
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+                            </div>
+                          )
+                        )}
+
+                        <p className="text-[11px] text-zinc-500">
+                          All-melamine drawer boxes with flush groove pulls. {mode === 'partial' && bayW >= 360 ? 'Adds a vertical side panel and top divider enclosure.' : 'Adds a top shelf so top drawer items stay enclosed.'}
+                        </p>
+                      </div>
+                    );
+                  })()}
+                  <div className="grid grid-cols-3 gap-2">
+                    {Array.from({ length: cabinet.drawerCount }, (_, idx) => cabinet.drawerHeights[idx] ?? 180).map((dh, idx) => (
+                      <div key={idx}>
+                        <label className="block text-[10px] text-zinc-500 mb-0.5">
+                          Slot {idx + 1} ({unit})
+                        </label>
+                        <DimensionInput
+                          valueMm={dh}
+                          unit={unit}
+                          minMm={40}
+                          maxMm={1200}
+                          onChangeMm={(v) => {
+                            const next = Array.from({ length: cabinet.drawerCount }, (_, i) => cabinet.drawerHeights[i] ?? 180);
+                            setDrawerSizingWarning(null);
+                            next[idx] = v;
+                            patch({ drawerHeights: next });
+                          }}
+                          className="w-full h-9 px-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 text-xs font-mono tabular-nums"
+                        />
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+            </div>
+    </>
+  );
 
   return (
     <div className="flex flex-col h-full">
@@ -652,7 +905,7 @@ export const InspectorSheet: React.FC<InspectorSheetProps> = ({
           [
             ['dims', 'Size & Move'],
             ['interior', 'Components'],
-            ['doors', 'Doors & Handles'],
+            ['doors', drawerOnly ? 'Drawers & Runners' : isDrawerCarcass ? 'Doors, Drawers & Runners' : 'Doors & Handles'],
             ['materials', 'Board & Edging'],
             ['plinth', 'Plinth & Tops'],
           ] as [InspectorTab, string][]
@@ -2094,9 +2347,11 @@ export const InspectorSheet: React.FC<InspectorSheetProps> = ({
                         <span className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">
                           Shelves (Height, Width &amp; Depth)
                         </span>
-                        <p className="text-[10px] text-zinc-500">
-                          {hingeCountPerDoor} hinges/door auto-shift clear of all shelf positions
-                        </p>
+                        {!drawerOnly && (
+                          <p className="text-[10px] text-zinc-500">
+                            {hingeCountPerDoor} hinges/door auto-shift clear of all shelf positions
+                          </p>
+                        )}
                       </div>
                     </div>
 
@@ -2306,192 +2561,7 @@ export const InspectorSheet: React.FC<InspectorSheetProps> = ({
               </div>
             )}
 
-            {/* Drawers */}
-            <div className="pt-2 border-t border-zinc-100 dark:border-zinc-800 space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">
-                  Drawers ({cabinet.drawerCount})
-                  <span className="ml-1.5 text-[10px] font-normal text-zinc-500">
-                    {cabinet.type === 'wardrobe'
-                      ? 'Off or 2–4'
-                      : cabinet.type === 'drawer'
-                        ? '2–5'
-                        : cabinet.type === 'base' || cabinet.type === 'sink'
-                          ? 'Off or 2–5'
-                          : `${minDrawers}–${maxDrawers}`}
-                  </span>
-                </span>
-                <div className="flex items-center gap-1">
-                  {minDrawers === 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setDrawerCount(0)}
-                      className={`h-8 px-2 rounded-lg border text-[11px] font-medium cursor-pointer ${
-                        cabinet.drawerCount === 0
-                          ? 'bg-zinc-900 text-white border-zinc-900 dark:bg-amber-500 dark:text-zinc-950'
-                          : 'border-zinc-200 dark:border-zinc-700'
-                      }`}
-                    >
-                      Off
-                    </button>
-                  )}
-                  {(cabinet.type === 'wardrobe'
-                    ? [2, 3, 4]
-                    : cabinet.type === 'chest'
-                      ? [3, 4, 5, 6]
-                      : [2, 3, 4, 5]
-                  ).map((n) => (
-                    <button
-                      key={n}
-                      type="button"
-                      onClick={() => setDrawerCount(n)}
-                      className={`h-8 w-8 rounded-lg border text-xs font-mono font-semibold cursor-pointer ${
-                        cabinet.drawerCount === n
-                          ? 'bg-zinc-900 text-white border-zinc-900 dark:bg-amber-500 dark:text-zinc-950'
-                          : 'border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800'
-                      }`}
-                    >
-                      {n}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {cabinet.drawerCount > 0 && (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => patch({ drawersExternal: !cabinet.drawersExternal })}
-                    className="w-full min-h-[40px] px-3 rounded-xl border border-zinc-200 dark:border-zinc-700 text-xs font-medium flex items-center justify-between cursor-pointer"
-                  >
-                    <span>Drawer Mounting</span>
-                    <span className="text-amber-600 dark:text-amber-400">
-                      {cabinet.drawersExternal ? 'External Fronts' : 'Internal (Groove Pulls)'}
-                    </span>
-                  </button>
-                  {!cabinet.drawersExternal && (() => {
-                    const tc = cabinet.materials.carcassThickness;
-                    const divCount = Math.max(0, Math.min(3, cabinet.dividers));
-                    const bayW = Math.round((cabinet.width - 2 * tc - divCount * tc) / (divCount + 1));
-                    const mode = cabinet.internalDrawerWidthMode ?? 'full';
-                    const defaultPartialW = Math.max(220, Math.min(bayW - 120, Math.round((bayW - tc) / 2)));
-                    return (
-                      <div className="space-y-2 rounded-xl bg-zinc-50 dark:bg-zinc-800/50 border border-zinc-200 dark:border-zinc-700 p-2.5">
-                        <div className="flex items-center justify-between">
-                          <span className="text-[11px] font-medium text-zinc-700 dark:text-zinc-300">
-                            Internal Bank Width
-                          </span>
-                          <span className="text-[10px] font-mono text-zinc-500">
-                            Bay {bayW}mm
-                          </span>
-                        </div>
-                        <div className="grid grid-cols-2 gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => patch({ internalDrawerWidthMode: 'full' })}
-                            className={`min-h-[36px] px-2 rounded-lg border text-[11px] font-medium cursor-pointer ${
-                              mode === 'full'
-                                ? 'bg-zinc-900 text-white border-zinc-900 dark:bg-amber-500 dark:text-zinc-950'
-                                : 'border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800'
-                            }`}
-                          >
-                            Full Width (+ Top Shelf)
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              patch({
-                                internalDrawerWidthMode: 'partial',
-                                internalDrawerWidth:
-                                  cabinet.internalDrawerWidth ?? defaultPartialW,
-                                internalDrawerSide: cabinet.internalDrawerSide ?? 'left',
-                              })
-                            }
-                            className={`min-h-[36px] px-2 rounded-lg border text-[11px] font-medium cursor-pointer ${
-                              mode === 'partial'
-                                ? 'bg-zinc-900 text-white border-zinc-900 dark:bg-amber-500 dark:text-zinc-950'
-                                : 'border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800'
-                            }`}
-                          >
-                            Partial (+ Side &amp; Top)
-                          </button>
-                        </div>
-
-                        {mode === 'partial' && (
-                          bayW < 360 ? (
-                            <p className="text-[11px] text-amber-600 dark:text-amber-400">
-                              Bay width ({bayW}mm) is under 360mm, so drawers default to full bay width with a top shelf.
-                            </p>
-                          ) : (
-                            <div className="grid grid-cols-2 gap-2 pt-0.5">
-                              <div>
-                                <label className="block text-[10px] text-zinc-500 mb-0.5">
-                                  Bank Width ({unit})
-                                </label>
-                                <DimensionInput
-                                  valueMm={cabinet.internalDrawerWidth ?? defaultPartialW}
-                                  unit={unit}
-                                  minMm={220}
-                                  maxMm={Math.max(240, bayW - 120)}
-                                  onChangeMm={(v) => patch({ internalDrawerWidth: v })}
-                                  className="w-full h-9 px-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-xs font-mono tabular-nums"
-                                />
-                              </div>
-                              <div>
-                                <label className="block text-[10px] text-zinc-500 mb-0.5">
-                                  Bank Position
-                                </label>
-                                <div className="grid grid-cols-2 gap-1">
-                                  {(['left', 'right'] as const).map((side) => (
-                                    <button
-                                      key={side}
-                                      type="button"
-                                      onClick={() => patch({ internalDrawerSide: side })}
-                                      className={`h-9 rounded-lg border text-[11px] font-medium capitalize cursor-pointer ${
-                                        (cabinet.internalDrawerSide ?? 'left') === side
-                                          ? 'bg-zinc-900 text-white border-zinc-900 dark:bg-amber-500 dark:text-zinc-950'
-                                          : 'border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800'
-                                      }`}
-                                    >
-                                      {side}
-                                    </button>
-                                  ))}
-                                </div>
-                              </div>
-                            </div>
-                          )
-                        )}
-
-                        <p className="text-[11px] text-zinc-500">
-                          All-melamine drawer boxes with flush groove pulls. {mode === 'partial' && bayW >= 360 ? 'Adds a vertical side panel and top divider enclosure.' : 'Adds a top shelf so top drawer items stay enclosed.'}
-                        </p>
-                      </div>
-                    );
-                  })()}
-                  <div className="grid grid-cols-3 gap-2">
-                    {cabinet.drawerHeights.map((dh, idx) => (
-                      <div key={idx}>
-                        <label className="block text-[10px] text-zinc-500 mb-0.5">
-                          Drw {idx + 1} ({unit})
-                        </label>
-                        <DimensionInput
-                          valueMm={dh}
-                          unit={unit}
-                          minMm={40}
-                          maxMm={1200}
-                          onChangeMm={(v) => {
-                            const next = [...cabinet.drawerHeights];
-                            next[idx] = v;
-                            patch({ drawerHeights: next });
-                          }}
-                          className="w-full h-9 px-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 text-xs font-mono tabular-nums"
-                        />
-                      </div>
-                    ))}
-                  </div>
-                </>
-              )}
-            </div>
+            {renderDrawerControls()}
 
             {/* Wardrobe Suitcase Box */}
             {cabinet.type === 'wardrobe' && (
@@ -2960,6 +3030,48 @@ export const InspectorSheet: React.FC<InspectorSheetProps> = ({
 
         {tab === 'doors' && (
           <>
+            {isDrawerCarcass && renderDrawerControls()}
+            {drawerOnly ? (
+              <div className="space-y-2">
+                {cabinet.drawersExternal && (
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block text-[11px] font-medium text-zinc-500 mb-1">
+                        Front Gap ({unit})
+                      </label>
+                      <DimensionInput
+                        valueMm={cabinet.doorGap ?? 2}
+                        unit={unit}
+                        minMm={1}
+                        maxMm={50}
+                        onChangeMm={(v) => patch({ doorGap: v })}
+                        className="w-full min-h-[40px] px-2.5 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 text-sm font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-zinc-500 mb-1">
+                        Drawer Front Mount
+                      </label>
+                      <select
+                        value={cabinet.doorMount}
+                        onChange={(e) => patch({ doorMount: e.target.value as DoorMount })}
+                        className="w-full min-h-[40px] px-2.5 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 text-xs"
+                      >
+                        <option value="overlay">Overlay</option>
+                        <option value="inset">Inset</option>
+                      </select>
+                    </div>
+                  </div>
+                )}
+                <p className="text-xs text-zinc-500">
+                  {cabinet.drawersExternal
+                    ? 'Drawer fronts: ' + cabinet.materials.doorThickness + 'mm board · ' + (cabinet.materials.doorEdgingThickness ?? 1) + 'mm edging'
+                    : 'Internal drawer fronts: ' + cabinet.materials.carcassThickness + 'mm board'}
+                  {' — change materials under Board & Edging.'}
+                </p>
+              </div>
+            ) : (
+              <>
             <div>
               <label className="block text-[11px] font-medium text-zinc-500 mb-1">
                 Door Material & Glazing Style
@@ -3267,10 +3379,13 @@ export const InspectorSheet: React.FC<InspectorSheetProps> = ({
               </div>
             )}
 
+              </>
+            )}
+
             {/* Wall-Side Filler / Spacer Panels */}
             <div className="pt-2 border-t border-zinc-100 dark:border-zinc-800 space-y-2">
               <span className="block text-xs font-semibold text-zinc-800 dark:text-zinc-200">
-                Wall-Side Door Clearance Fillers
+                {drawerOnly ? 'Wall-Side Clearance Fillers' : 'Wall-Side Door Clearance Fillers'}
               </span>
               <div className="grid grid-cols-2 gap-2.5">
                 <div className="p-2.5 rounded-xl border border-zinc-200 dark:border-zinc-800 space-y-1.5">
@@ -3375,10 +3490,10 @@ export const InspectorSheet: React.FC<InspectorSheetProps> = ({
                   <>
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">
-                        Handles &amp; Hardware
+                        {drawerOnly ? 'Drawer Handles & Runners' : 'Handles & Hardware'}
                       </span>
                       <span className="text-[10px] font-mono text-amber-600 dark:text-amber-400">
-                        {hingeEval ? `${hingeEval.qty} hinges/door (${hingeEval.estimatedWeightKg.toFixed(1)}kg)` : `${hingeCountPerDoor} hinges/door`}
+                        {drawerOnly ? `${cabinet.drawerCount} drawers` : hingeEval ? `${hingeEval.qty} hinges/door (${hingeEval.estimatedWeightKg.toFixed(1)}kg)` : `${hingeCountPerDoor} hinges/door`}
                       </span>
                     </div>
 
@@ -3529,6 +3644,7 @@ export const InspectorSheet: React.FC<InspectorSheetProps> = ({
                       </p>
                     )}
 
+                    {!drawerOnly && (<>
                     {/* Manufacturer Hinge Selection */}
                     <div className="grid grid-cols-2 gap-2">
                       <div>
@@ -3617,6 +3733,8 @@ export const InspectorSheet: React.FC<InspectorSheetProps> = ({
                         })}
                       </div>
                     </div>
+
+                    </>)}
 
                     {/* Manufacturer Drawer Runner Selection */}
                     <div className="space-y-2">
@@ -3771,9 +3889,11 @@ export const InspectorSheet: React.FC<InspectorSheetProps> = ({
                         )}
                       </div>
                     )}
-                    <p className="text-[10px] text-zinc-500">
-                      Hinge placement avoids all shelves, dividers, hanging rails &amp; internal drawers automatically.
-                    </p>
+                    {!drawerOnly && (
+                      <p className="text-[10px] text-zinc-500">
+                        Hinge placement avoids all shelves, dividers, hanging rails &amp; internal drawers automatically.
+                      </p>
+                    )}
                   </>
                 );
               })()}
@@ -3794,7 +3914,7 @@ export const InspectorSheet: React.FC<InspectorSheetProps> = ({
               <div className="grid grid-cols-2 gap-2">
                 {(
                   [
-                    ['doorColorId', 'Doors'],
+                    ['doorColorId', drawerOnly ? 'Drawer Fronts' : 'Doors'],
                     ['carcassColorId', 'Carcass'],
                     ['interiorColorId', 'Interior'],
                     ['edgingColorId', 'Edging'],
@@ -4151,7 +4271,7 @@ export const InspectorSheet: React.FC<InspectorSheetProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="block text-[10px] text-zinc-500 mb-1">Doors (mm)</label>
+                  <label className="block text-[10px] text-zinc-500 mb-1">{drawerOnly ? 'Fronts (mm)' : 'Doors (mm)'}</label>
                   <NumberInput
                     value={cabinet.materials.doorThickness}
                     min={6}
@@ -4766,7 +4886,7 @@ export const InspectorSheet: React.FC<InspectorSheetProps> = ({
                   </div>
                   <div>
                     <label className="block text-[10px] text-zinc-500 mb-1">
-                      Doors Edge (mm)
+                      {drawerOnly ? 'Front Edge (mm)' : 'Doors Edge (mm)'}
                     </label>
                     <NumberInput
                       value={cabinet.materials.doorEdgingThickness ?? 1}

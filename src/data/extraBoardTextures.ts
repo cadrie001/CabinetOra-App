@@ -828,17 +828,74 @@ export function withUploadedBoardTextures(colors: MelamineColor[]): MelamineColo
   return [...colors.filter((color) => !byId.has(color.id)), ...UPLOADED_BOARD_COLORS];
 }
 
-// Size-aware UVs; source image grain is vertical. A 2.44m visual repeat
-// is a rendering assumption only, and never changes cut dimensions or grain metadata.
-export function boardFinishUV(
-  texture: UploadedBoardTexture,
-  u: number, v: number,
-  faceWidthM: number, faceHeightM: number,
-  grainAlongU: boolean,
+// Rendering-only grain projection. The board images are vertical-grained.
+// Sample dimensions are illustrative, not manufacturer-certified physical repeats.
+// A single pixels-per-metre factor preserves each image's native aspect ratio.
+export type BoardGrainScale = 'fine' | 'natural' | 'large';
+export type GrainAxis = 0 | 1 | 2; // local X, Y, Z
+export type GrainVec3 = [number, number, number];
+export type BoardTextureSize = { width: number; height: number };
+export const BOARD_GRAIN_TEXELS_PER_METRE = 700;
+const SCALE_FACTOR: Record<BoardGrainScale, number> = {
+  fine: 0.7, natural: 1, large: 1.5,
+};
+
+export function dominantAxis(vector: GrainVec3): GrainAxis {
+  const x = Math.abs(vector[0]), y = Math.abs(vector[1]), z = Math.abs(vector[2]);
+  return x >= y && x >= z ? 0 : y >= z ? 1 : 2;
+}
+
+// Use the physically thinnest dimension to identify the broad faces.
+// Equal-size edge cases use the panel's inferred orientation as a tie-break.
+export function boardBroadNormal(dimensions: GrainVec3, preferred: GrainAxis): GrainAxis {
+  const min = Math.min(...dimensions);
+  if (Math.abs(dimensions[preferred] - min) < 1e-6) return preferred;
+  return dimensions[0] === min ? 0 : dimensions[1] === min ? 1 : 2;
+}
+
+export function boardPanelGrainAxis(
+  dimensions: GrainVec3,
+  preferredNormal: GrainAxis,
+  grain: 'lengthwise' | 'cross' | 'none',
+  swapWL = false,
+): GrainAxis {
+  const normal = boardBroadNormal(dimensions, preferredNormal);
+  // For broad XZ planes L is X; for broad XY and ZY planes L is Y.
+  const length: GrainAxis = normal === 1 ? 0 : 1;
+  const width: GrainAxis = normal === 0 ? 2 : normal === 1 ? 2 : 0;
+  if (grain === 'none') return dimensions[length] >= dimensions[width] ? length : width;
+  return ((grain === 'cross') !== swapWL) ? width : length;
+}
+
+export function stableBoardPhase(cabinetId: string): [number, number] {
+  let a = 2166136261, b = 0x6d2b79f5;
+  for (let i = 0; i < cabinetId.length; i++) {
+    a = Math.imul(a ^ cabinetId.charCodeAt(i), 16777619);
+    b = Math.imul(b ^ cabinetId.charCodeAt(i), 1597334677);
+  }
+  return [(a >>> 0) / 4294967296, (b >>> 0) / 4294967296];
+}
+
+export function boardGrainUV(
+  texture: BoardTextureSize,
+  pointM: GrainVec3,
+  faceNormal: GrainAxis,
+  panelGrain: GrainAxis,
+  dimensions: GrainVec3,
+  scale: BoardGrainScale = 'natural',
+  phase: [number, number] = [0, 0],
 ): [number, number] {
-  const repeatLength = 2.44;
-  const repeatWidth = repeatLength * texture.width / texture.height;
-  return grainAlongU
-    ? [v * faceHeightM / repeatWidth, -u * faceWidthM / repeatLength]
-    : [u * faceWidthM / repeatWidth, v * faceHeightM / repeatLength];
+  const axes = ([0, 1, 2] as GrainAxis[]).filter((axis) => axis !== faceNormal);
+  // A narrow cut edge whose normal points along the grain uses its longer axis.
+  const grainAxis = panelGrain === faceNormal
+    ? (dimensions[axes[0]] >= dimensions[axes[1]] ? axes[0] : axes[1])
+    : panelGrain;
+  const acrossAxis = axes[0] === grainAxis ? axes[1] : axes[0];
+  const pixelsPerMetre = BOARD_GRAIN_TEXELS_PER_METRE / SCALE_FACTOR[scale];
+  // Source U is across the wood fibres, source V is along them.
+  // Coordinates are physical distances, not panel-normalized UVs.
+  return [
+    phase[0] + pointM[acrossAxis] * pixelsPerMetre / texture.width,
+    phase[1] + pointM[grainAxis] * pixelsPerMetre / texture.height,
+  ];
 }

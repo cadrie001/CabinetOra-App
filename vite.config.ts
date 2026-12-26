@@ -79,7 +79,7 @@ export default defineConfig(() => {
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,json}'],
           maximumFileSizeToCacheInBytes: 10 * 1024 * 1024,
-          navigateFallbackDenylist: [/^\/api\//, /^\/admin/, /^\/support/],
+          navigateFallbackDenylist: [/^\/api\//, /^\/admin/, /^\/support/, /^\/_cloudshell(?:\/|$)/],
           runtimeCaching: [
             {
               urlPattern: /^\/api\//,

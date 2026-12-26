@@ -1,8 +1,9 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useState } from 'react';
 import { FileText, Printer } from 'lucide-react';
 import { CuttingReport } from '../engine/cuttingList';
 import { optimiseSheets } from '../engine/optimiser';
 import { QuoteTotals, exportQuotePDF, formatZAR } from '../engine/pdfExport';
+import { scopedWorkshopProjects } from '../engine/workshopIndex';
 import { CompanyProfile, CostingSettings, DisplayUnit, Project } from '../types';
 import { formatDimsPair } from '../utils/units';
 import { NumberInput } from './DimensionInput';
@@ -38,6 +39,7 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
   company,
 }) => {
   const c = project.costing;
+  const [quoteError, setQuoteError] = useState<string | null>(null);
 
   const extraProjects = useMemo(
     () => allProjects.filter((p) => p.id !== project.id && extraProjectIds.includes(p.id)),
@@ -140,6 +142,34 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
     };
   }, [c, report, sheetGroups]);
 
+  const oversizedCount = sheetGroups.reduce((total, group) => total + (group.oversizedCount ?? 0), 0);
+  const normalized = (s?: string) => (s || '').trim().toLowerCase();
+  const mixedClients = extraProjects.some((p) =>
+    (['clientName', 'clientEmail', 'clientPhone'] as const).some(key =>
+      normalized(project[key]) && normalized(p[key]) &&
+      normalized(project[key]) !== normalized(p[key])),
+  );
+  const customerQuoteBlocked = oversizedCount > 0 || mixedClients || !includedRunEntries.some(({ run }) => run.cabinets.length > 0);
+  const downloadCustomer = async () => {
+    setQuoteError(null);
+    try {
+      if (customerQuoteBlocked) throw new Error('Resolve quotation checks first.');
+      const { exportCustomerQuotation } = await import('../engine/workshopPdf');
+      exportCustomerQuotation(project, extraProjects, filterRunId, totals, company);
+    } catch (error) {
+      setQuoteError(error instanceof Error ? error.message : 'Unable to export quotation.');
+    }
+  };
+  const downloadInternal = () => {
+    setQuoteError(null);
+    try {
+      const [scoped, ...extras] = scopedWorkshopProjects(project, extraProjects, filterRunId);
+      exportQuotePDF(scoped, report, sheetGroups, totals, unit, extras, company);
+    } catch (error) {
+      setQuoteError(error instanceof Error ? error.message : 'Unable to export internal costing.');
+    }
+  };
+
   const distinctThicknesses = Array.from(
     new Set(sheetGroups.map((s) => s.thickness)),
   ).sort((a, b) => a - b);
@@ -156,7 +186,7 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
             Costing &amp; Client Quote (ZAR)
           </h2>
           <p className="text-xs text-[#64748B] dark:text-slate-400">
-            Edit sheet, edging, hardware, labour and markup rates in South African Rand.
+            Internal costs and markup are private. Use Customer Quote PDF for the client-ready selling price.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -166,21 +196,32 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
             className="inline-flex items-center gap-1.5 min-h-[40px] px-3.5 rounded-xl border border-[#E2E8F0] dark:border-[#1E2E47] bg-white dark:bg-[#111C2E] text-xs font-medium hover:bg-[#F5F7FA] dark:hover:bg-[#1A2942] cursor-pointer"
           >
             <Printer className="w-4 h-4 text-[#0756A5]" />
-            <span>Print</span>
+            <span>Print internal costing</span>
           </button>
-          <button
-            type="button"
-            onClick={() =>
-              exportQuotePDF(project, report, sheetGroups, totals, unit, extraProjects, company)
-            }
-            className="inline-flex items-center gap-1.5 min-h-[40px] px-4 rounded-xl bg-[#082D5B] hover:bg-[#0756A5] text-white text-xs font-semibold border-b-2 border-[#F36C0B] cursor-pointer"
-          >
+          <button type="button" onClick={downloadInternal}
+            className="inline-flex items-center gap-1.5 min-h-[40px] px-3.5 rounded-xl border border-[#E2E8F0] dark:border-[#1E2E47] bg-white dark:bg-[#111C2E] text-xs font-medium cursor-pointer">
+            <FileText className="w-4 h-4" />
+            Internal Costing PDF
+          </button>
+          <button type="button" onClick={() => void downloadCustomer()} disabled={customerQuoteBlocked}
+            className="inline-flex items-center gap-1.5 min-h-[40px] px-4 rounded-xl bg-[#082D5B] hover:bg-[#0756A5] text-white text-xs font-semibold border-b-2 border-[#F36C0B] disabled:opacity-50 cursor-pointer">
             <FileText className="w-4 h-4 text-[#F36C0B]" />
-            <span>Export Quote PDF</span>
+            Customer Quote PDF
           </button>
         </div>
       </div>
 
+      {quoteError && <p role="alert" className="text-sm text-red-700 dark:text-red-300">{quoteError}</p>}
+      {oversizedCount > 0 && (
+        <p role="alert" className="rounded-xl bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 p-3 text-xs">
+          {oversizedCount} panel(s) do not fit the stock sheet. Resolve oversized parts in Optimiser before issuing a customer quote. Internal estimates remain available.
+        </p>
+      )}
+      {mixedClients && (
+        <p role="alert" className="rounded-xl bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 p-3 text-xs">
+          Included projects have different client details. Choose projects belonging to the same customer before exporting.
+        </p>
+      )}
       <ProjectScopeBar
         activeProject={project}
         allProjects={allProjects}
@@ -462,7 +503,7 @@ export const QuoteView: React.FC<QuoteViewProps> = ({
                 <div className="text-xs text-[#F36C0B] font-semibold">
                   {company?.organisationName || c.businessName}
                 </div>
-                <h3 className="text-xl font-bold mt-0.5">Quotation</h3>
+                <h3 className="text-xl font-bold mt-0.5">Internal costing preview</h3>
                 <div className="text-xs text-slate-300 mt-1">
                   {includedProjects.map((p) => p.name).join(' + ')} · Client:{' '}
                   {project.clientName || 'N/A'}

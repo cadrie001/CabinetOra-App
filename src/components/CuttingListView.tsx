@@ -36,6 +36,7 @@ import {
 import { formatDim, formatDimValue } from '../utils/units';
 import { NumberInput } from './DimensionInput';
 import { ProjectScopeBar } from './ProjectScopeBar';
+import { HingeBoringView } from './HingeBoringView';
 
 interface CuttingListViewProps {
   project: Project;
@@ -85,10 +86,12 @@ export const CuttingListView: React.FC<CuttingListViewProps> = ({
   onUpdatePartOverride,
   onUpdateHardwareOverride,
 }) => {
-  const [subTab, setSubTab] = useState<'parts' | 'edging' | 'plinth_cleats' | 'hardware'>('parts');
+  const [subTab, setSubTab] = useState<'parts' | 'edging' | 'plinth_cleats' | 'hardware' | 'hinge_boring'>('parts');
   const [tableMode, setTableMode] = useState<'grouped' | 'detailed'>('grouped');
   const [editing, setEditing] = useState<EditingSelection | null>(null);
   const [applyToAllGroup, setApplyToAllGroup] = useState(true);
+  const [workshopBusy, setWorkshopBusy] = useState(false);
+  const [workshopError, setWorkshopError] = useState<string | null>(null);
 
   const extraProjects = allProjects.filter(
     (p) => p.id !== project.id && extraProjectIds.includes(p.id),
@@ -101,6 +104,21 @@ export const CuttingListView: React.FC<CuttingListViewProps> = ({
 
   const handleExportExcel = () => {
     exportCuttingListExcel(project, report, unit, extraProjects, company);
+  };
+
+  const handleWorkshopExport = async (kind: 'labels' | 'assembly') => {
+    if (workshopBusy) return;
+    setWorkshopBusy(true);
+    setWorkshopError(null);
+    try {
+      const { exportWorkshopLabels, exportAssemblyPack } = await import('../engine/workshopPdf');
+      if (kind === 'labels') await exportWorkshopLabels(project, report);
+      else exportAssemblyPack(project, extraProjects, filterRunId, report, _colors);
+    } catch (error) {
+      setWorkshopError(error instanceof Error ? error.message : 'Unable to export workshop PDF.');
+    } finally {
+      setWorkshopBusy(false);
+    }
   };
 
   const cycleGrain = (g: GrainDirection): GrainDirection => {
@@ -149,6 +167,18 @@ export const CuttingListView: React.FC<CuttingListViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button type="button" onClick={() => void handleWorkshopExport('labels')}
+            disabled={workshopBusy || report.parts.length === 0}
+            className="inline-flex items-center gap-1.5 min-h-[38px] px-3.5 rounded-xl border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-medium hover:bg-zinc-50 dark:hover:bg-zinc-800 disabled:opacity-50 cursor-pointer">
+            <Layers className="w-3.5 h-3.5 text-[#0756A5]" />
+            {workshopBusy ? 'Preparing PDF...' : 'Print QR Labels'}
+          </button>
+          <button type="button" onClick={() => void handleWorkshopExport('assembly')}
+            disabled={workshopBusy || report.parts.length === 0}
+            className="inline-flex items-center gap-1.5 min-h-[38px] px-3.5 rounded-xl border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-medium hover:bg-zinc-50 dark:hover:bg-zinc-800 disabled:opacity-50 cursor-pointer">
+            <Wrench className="w-3.5 h-3.5 text-[#0756A5]" />
+            Assembly Pack
+          </button>
           <button
             type="button"
             onClick={handleExportExcel}
@@ -179,6 +209,9 @@ export const CuttingListView: React.FC<CuttingListViewProps> = ({
         onOpenProjectsModal={onOpenProjectsModal}
       />
 
+      {workshopError && (
+        <p role="alert" className="text-sm text-red-700 dark:text-red-300">{workshopError}</p>
+      )}
       {report.warnings.length > 0 && (
         <div className="rounded-2xl border border-[#F36C0B]/40 dark:border-[#F36C0B]/40 bg-[#F36C0B]/10 dark:bg-[#F36C0B]/15 p-3.5 space-y-1.5">
           <div className="flex items-center gap-2 text-xs font-semibold text-[#082D5B] dark:text-[#FDBA74]">
@@ -208,6 +241,7 @@ export const CuttingListView: React.FC<CuttingListViewProps> = ({
               ['edging', `Edging (${report.edgingSummary.length})`],
               ['plinth_cleats', `Plinth & Cleats (${report.plinthSchedule.length + report.cleatSchedule.length})`],
               ['hardware', 'Hardware Required'],
+              ['hinge_boring', `Hinge Boring (${report.hingeSchedule.length})`],
             ] as const
           ).map(([k, label]) => (
             <button
@@ -707,6 +741,8 @@ export const CuttingListView: React.FC<CuttingListViewProps> = ({
         </div>
       )}
 
+      {subTab === 'hinge_boring' && <HingeBoringView schedule={report.hingeSchedule} />}
+
       {subTab === 'edging' && (
         <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 overflow-hidden">
           <div className="px-4 py-3 border-b border-zinc-200 dark:border-zinc-800 flex items-center justify-between">
@@ -1104,7 +1140,10 @@ export const CuttingListView: React.FC<CuttingListViewProps> = ({
                         {hs.modelName} · Ø{hs.cupDiameterMm}mm K={hs.cupSetbackMm}mm · {hs.estimatedWeightKg.toFixed(1)}kg
                       </div>
                       <div className="text-[11px] text-zinc-500 font-mono">
-                        Positions from bottom: {hs.hingePositionsFromBottomMm.join(', ')} mm
+                        {hs.boring?.status === 'manual' ? 'Manual template required — see Hinge Boring.'
+                          : `Cup centres from finished bottom: ${hs.hingePositionsFromBottomMm.join(', ')} mm`}
+                        <button type="button" onClick={() => setSubTab('hinge_boring')}
+                          className="block mt-1 text-blue-600 dark:text-blue-400 underline">View hinge hole schedule</button>
                       </div>
                     </div>
                   ))}

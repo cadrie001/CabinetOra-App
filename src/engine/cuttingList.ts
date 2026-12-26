@@ -36,6 +36,7 @@ import {
 import { getHandleColorOption } from '../data/wallPaintColors';
 import { getWorktopPattern, getWorktopProfileLabel } from '../data/worktopColors';
 import { resolveBackConstruction } from './backPanel';
+import { buildHingeBoringSpec, getDoorLocalHingeYs } from './hingeBoring';
 import { computeEdgingMm, resolvePhysicalEdges } from './edgeBanding';
 import { computeCabinetBayLayout, generateCabinetPanels, getDoorHingeCount } from './geometry';
 import {
@@ -604,14 +605,43 @@ export function buildCuttingReportForProjects(
             p.name,
             finishedDoorW,
             finishedDoorH,
-            p.hingeYs ?? [],
+            getDoorLocalHingeYs(p),
           );
           const hCount =
             p.hingeCount ??
             doorEval.qty ??
             getDoorHingeCount(cab.type, p.partKey, finishedDoorH, finishedDoorW, cab);
-          hingeSchedule.push({ ...doorEval.entry, qty: hCount });
-          cabHingeEntries.push({ ...doorEval.entry, qty: hCount });
+          const boring = buildHingeBoringSpec({
+            panel: p,
+            partId: `${proj.id}__${cab.id}__${p.partKey}`,
+            runName: scopedRunName,
+            finishedWidthMm: finishedDoorW,
+            finishedHeightMm: finishedDoorH,
+            quantity: hCount,
+            cupDiameterMm: doorEval.entry.cupDiameterMm,
+            cupSetbackMm: doorEval.entry.cupSetbackMm,
+            warnings: [
+              ...doorEval.warnings,
+              ...(hCount < doorEval.qty ? ['Calculated hinge quantity is below the hardware evaluation; check the selected model and load.'] : []),
+            ],
+            manualReason:
+              cab.hingeType === 'gas_lift_top' || doorEval.model.hingeType === 'gas_lift_top'
+                ? 'Lift hardware requires its manufacturer drilling template.'
+                : cab.type === 'blind_corner' && doorEval.model.hingeType !== 'corner_165'
+                  ? 'Confirm the 165-degree blind corner hinge model and template before drilling.'
+                  : undefined,
+          });
+          const hingeEntry: HingeSpecEntry = {
+            ...doorEval.entry,
+            qty: hCount,
+            hingePositionsFromBottomMm: boring.holes.map(hole => hole.yFromBottomMm),
+            boring,
+          };
+          hingeSchedule.push({
+            ...hingeEntry,
+            cabinetName: isCombined ? `${proj.name} · ${cab.name}` : cab.name,
+          });
+          cabHingeEntries.push(hingeEntry);
           totalHingesAll += hCount;
           if (cab.hardwareConfig?.hingeScrewSize === '4.0x16') {
             screws40x16Hinge += hCount * 4; // 2× cup screws + 2× mounting plate screws per hinge (4.0x16mm)
@@ -963,7 +993,7 @@ export function buildCuttingReportForProjects(
       key: `hinge_${type}`,
       category: 'hinge',
       name: label,
-      specification: `${specStr} (35mm cup + mounting plate)`,
+      specification: `${specStr} (see hinge schedule for selected model and cup details)`,
       calculatedQty: d.qty,
       unit: 'pcs',
       unitPrice: c.hingePrice,
@@ -1274,7 +1304,7 @@ export function buildCuttingReportForProjects(
   }
   if (hingeSchedule.length > 0) {
     assemblyInstructionsSet.add(
-      '4. Drill 35mm Euro hinge cups (K=4.5mm setback) at listed positions from bottom edge and fasten with 3.5×16mm or 4.0×16mm hinge screws. Door width deducts 1mm edging all round plus 2mm clearance per side (e.g. 600mm → 596mm finished → 594mm cut); door height deducts edging only (e.g. 2100mm → 2100mm finished → 2098mm cut).',
+      '4. Use the Door Hinge Boring Schedule for cup centres on the finished rear face. Confirm actual door dimensions, selected hinge cup diameter, setback, depth and fixing pattern against its exact manufacturer template. Do not use estimated positions for manual-template doors. Door cut sizes already account for configured edging; verify finished size after edge-banding.',
     );
   }
   if (runnerSchedule.length > 0) {
@@ -1531,17 +1561,17 @@ export function buildCuttingReportForProjects(
   if (totalHingesAll > 0) {
     bitsBreakdown.push({
       key: 'bit_35mm_forstner',
-      name: '35 mm Carbide Hinge Cup Forstner Bit',
+      name: 'Hinge Cup Boring Bit (tooling allowance)',
       bitType: 'Carbide Forstner Bore Bit',
       qty: 1,
-      purpose: `Bores 35mm × 13mm concealed hinge cups (${totalHingesAll} hinges)`,
+      purpose: 'Tooling allowance only. Select cup bit diameter and boring depth from the exact hinge template.',
     });
     pushHwRow({
       key: 'bit_35mm_forstner',
       category: 'bit',
-      name: '35 mm Carbide Hinge Cup Forstner Bit',
-      specification: `Bores 35mm Euro hinge cups (K=4.5mm) for ${totalHingesAll} hinges`,
-      sizeLabel: 'Ø 35 mm',
+      name: 'Hinge Cup Boring Bit (tooling allowance)',
+      specification: 'Tooling allowance only; verify cup diameter, setback and depth for the selected hardware.',
+      sizeLabel: 'Model-specific',
       calculatedQty: 1,
       unit: 'pcs',
       unitPrice: 195,

@@ -1,3 +1,4 @@
+import { BORING_DATUM, BORING_CHECK } from './hingeBoring';
 import * as XLSX from 'xlsx';
 import { CompanyProfile, DisplayUnit, Project } from '../types';
 import { formatDimValue } from '../utils/units';
@@ -399,7 +400,7 @@ export function buildCuttingListWorkbook(
       'Cup (mm)',
       'Setback K (mm)',
       'Mounting Plate',
-      'Hinge Y Positions From Bottom (mm)',
+      'Hinge Y From Finished Bottom (mm)',
       'Warnings',
     ],
     ...report.hingeSchedule.map((h) => [
@@ -416,7 +417,7 @@ export function buildCuttingListWorkbook(
       h.cupSetbackMm,
       h.mountingPlateSpec,
       h.hingePositionsFromBottomMm.join(', '),
-      h.warnings.length > 0 ? h.warnings.join(' | ') : 'OK',
+      h.boring ? [h.boring.status.toUpperCase(), ...h.boring.notes].join(' | ') : h.warnings.join(' | '),
     ]),
     [],
     ['Drawer Runner Specifications & Exact Clearances'],
@@ -508,6 +509,42 @@ export function buildCuttingListWorkbook(
     { wch: 32 },
   ];
   XLSX.utils.book_append_sheet(wb, wsHingeRunner, 'Hinges & Runners');
+
+  const boringData: (string | number)[][] = [
+    ['Hinge Boring Schedule - dimensions in mm'],
+    [BORING_DATUM],
+    [BORING_CHECK],
+    ['Run', 'Cabinet', 'Door', 'Part ID', 'Model', 'Status',
+      'Finished W', 'Finished H', 'Raw cut W', 'Raw cut L', 'Hinges per door',
+      'Cup holes per door', 'Front hinge side', 'Hole number', 'Cup diameter',
+      'K: edge to rim', 'Hinged edge to centre', 'X from rear left',
+      'Y from bottom', 'From top', 'Checks'],
+  ];
+  for (const h of report.hingeSchedule) {
+    const b = h.boring;
+    const prefix: (string | number)[] = [
+      b?.runName ?? '', h.cabinetName, h.doorLabel, b?.partId ?? '', h.modelName,
+      b?.status === 'ready' ? 'CALCULATED' : b?.status === 'review' ? 'REVIEW' : 'MANUAL TEMPLATE',
+      b?.finishedWidthMm ?? h.doorWidthMm, b?.finishedHeightMm ?? h.doorHeightMm,
+      b?.rawWidthW ?? '', b?.rawLengthL ?? '', h.qty,
+      b && b.status !== 'manual' ? b.holes.length : 'Not established',
+      b?.frontHingeSide ?? '',
+    ];
+    if (b && b.status !== 'manual') {
+      for (const hole of b.holes) {
+        boringData.push([...prefix, hole.number, h.cupDiameterMm, h.cupSetbackMm,
+          b.edgeToCentreMm ?? '', hole.xFromBackLeftMm, hole.yFromBottomMm,
+          hole.yFromTopMm, b.notes.join(' | ')]);
+      }
+    } else {
+      boringData.push([...prefix, '', '', '', '', '', '', '', b?.notes.join(' | ') ?? 'Verify template.']);
+    }
+  }
+  const wsBoring = XLSX.utils.aoa_to_sheet(boringData);
+  wsBoring['!cols'] = [24, 28, 27, 38, 30, 24, 14, 14, 13, 13, 16, 20, 17,
+    14, 14, 16, 20, 18, 18, 15, 68].map(wch => ({ wch }));
+  if (report.hingeSchedule.length) wsBoring['!autofilter'] = { ref: `A4:U${boringData.length}` };
+  XLSX.utils.book_append_sheet(wb, wsBoring, 'Hinge Boring');
 
   // 6. Handle Drilling Coordinates & Finish Sheet
   const drillingData: (string | number)[][] = [
